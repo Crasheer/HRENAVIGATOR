@@ -46,7 +46,7 @@
 
 ## Как это работает
 
-- Панель — отдельный экземпляр `lighttpd`, который слушает только LAN-адрес роутера (по умолчанию `192.168.3.1:8095`) и не затрагивает другие экземпляры lighttpd.
+- Панель — отдельный экземпляр `lighttpd`, который слушает только LAN-адрес роутера (по умолчанию `192.168.1.1:8095`) и не затрагивает другие экземпляры lighttpd.
 - Статика лежит в `/opt/etc/hrenvpn-xray/www`, API — `/opt/etc/hrenvpn-xray/cgi-bin/api.sh`.
 - Xray-конфигурация XKeen находится в `/opt/etc/xray/configs`. `install.sh` при необходимости один раз добавляет в `03_inbounds.json` локальный SOCKS `127.0.0.1:1182` для watchdog (существующий inbound не трогает). Сама панель меняет только:
   - `04_outbounds.json` — outbounds `proxy`, `direct`, `block`;
@@ -66,7 +66,7 @@
 
 - Роутер Keenetic с установленным **Entware** в `/opt` и доступом по SSH под `root`.
 - **XKeen + Xray-core** — ставится первой командой ниже.
-- Свободный LAN-порт (по умолчанию `8095`); вход проверяется через веб-интерфейс Keenetic (NDMS `/auth`, по умолчанию `http://192.168.3.1/auth`).
+- Свободный LAN-порт (по умолчанию `8095`); вход проверяется через веб-интерфейс Keenetic (NDMS `/auth`, по умолчанию `http://192.168.1.1/auth`).
 - В `03_inbounds.json` XKeen должен быть inbound на порту `1181` (redirect/dokodemo-door); локальный SOCKS `127.0.0.1:1182` для health-check watchdog `install.sh` добавляет сам, если его нет (с резервной копией). Если порты отличаются, измените константы в `lib.sh` / `ops.sh` или переменную `HX_HEALTH_SOCKS_PORT`.
 
 Пакеты Entware (`jq`, `curl`, `ca-bundle`, `lighttpd`, `lighttpd-mod-cgi`, `lighttpd-mod-setenv`, `php8-cgi`, `php8-mod-curl`, `php8-mod-sodium`) `install.sh` доустанавливает сам, если их нет. Установка и обновление выполняются от `root`, потому что панель редактирует `/opt/etc/xray/configs` и управляет `S99xkeen`.
@@ -118,7 +118,7 @@ curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.
 http://<LAN_IP>:8095/
 ```
 
-По умолчанию это `http://192.168.3.1:8095/`. Войдите с логином и паролем веб-интерфейса Keenetic — панель проверит их через NDMS `/auth` и не сохраняет.
+По умолчанию это `http://192.168.1.1:8095/`. Войдите с логином и паролем веб-интерфейса Keenetic — панель проверит их через NDMS `/auth` и не сохраняет.
 
 ### Обновление
 
@@ -137,12 +137,12 @@ curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.
 `/opt/etc/hrenvpn-xray/panel.conf`:
 
 ```sh
-HX_LISTEN_IP=192.168.3.1   # LAN-адрес роутера, который слушает панель
+HX_LISTEN_IP=192.168.1.1   # LAN-адрес роутера, который слушает панель
 HX_LISTEN_PORT=8095        # порт панели
 HX_PANEL_TITLE="hrenvpn × Keenetic"
 ```
 
-После изменения `panel.conf` повторите вторую команду установки (`curl -fsSL .../install.sh | sh`) или вручную перегенерируйте `lighttpd.conf` и перезапустите `S99hrenvpn-xray`. `install.sh` также обновляет `HX_NDM_AUTH_URL` в `lib.sh` под выбранный `HX_LISTEN_IP`.
+По умолчанию используется стандартный LAN-адрес Keenetic — `192.168.1.1`. Если LAN-адрес вашего роутера другой, измените `HX_LISTEN_IP` в `panel.conf` и повторите вторую команду установки (`curl -fsSL .../install.sh | sh`) или вручную перегенерируйте `lighttpd.conf` и перезапустите `S99hrenvpn-xray`. `install.sh` также обновляет `HX_NDM_AUTH_URL` в `lib.sh` под выбранный `HX_LISTEN_IP`.
 
 ### Основные параметры `lib.sh`
 
