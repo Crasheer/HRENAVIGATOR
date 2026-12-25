@@ -22,6 +22,13 @@
     subAutoFastUntil: 0,
     statusBusy: false,
     logReq: 0,
+    appUpdate: null,
+    appUpdateBase: '',
+    appUpdateBusy: false,
+    appUpdateAction: '',
+    appUpdateFastUntil: 0,
+    appUpdateReloading: false,
+    updateTimer: null,
     traffic: { timer: null, busy: false, history: [], last: null, errors: 0 }
   };
 
@@ -94,6 +101,12 @@
     S.autoFastUntil = 0;
     S.subAutoBusy = false;
     S.subAutoFastUntil = 0;
+    S.appUpdate = null;
+    S.appUpdateBase = '';
+    S.appUpdateBusy = false;
+    S.appUpdateAction = '';
+    S.appUpdateFastUntil = 0;
+    S.appUpdateReloading = false;
     stopTimers();
     S.traffic.history = [];
     S.traffic.last = null;
@@ -129,6 +142,7 @@
     if (S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = null; }
     if (S.autoTimer) { clearInterval(S.autoTimer); S.autoTimer = null; }
     if (S.logsTimer) { clearInterval(S.logsTimer); S.logsTimer = null; }
+    if (S.updateTimer) { clearInterval(S.updateTimer); S.updateTimer = null; }
     stopTraffic();
   }
 
@@ -138,6 +152,7 @@
       if (!S.authed || document.hidden) return;
       if (S.view === 'servers' && !S.autoTimer) loadServers();
       if (S.view === 'servers' || S.view === 'control') loadStatus(true);
+      if (S.view === 'control') loadAppUpdate(true);
     }, 12000);
   }
 
@@ -171,6 +186,7 @@
     }
     if (name === 'servers') { startTraffic(); syncAutoPoll(); }
     else stopTraffic();
+    if (name === 'control') loadAppUpdate();
     if (name === 'subs') renderSubsManage();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -296,6 +312,7 @@
     $('statPort').textContent = portOk ? '1181 открыт' : '1181 закрыт';
     $('statUptime').textContent = 'uptime ' + fmtUptime(d.system.uptime_s) + ' · LA ' + (d.system.load || '—');
     $('footerActive').textContent = active ? ('Активный сервер: ' + active.name) : 'Сервер не выбран';
+    if ($('footerVersion')) $('footerVersion').textContent = d.version ? (' v' + d.version) : '';
 
     $('controlXkeenState').textContent = 'Состояние: ' + (running ? ('Xray запущен' + (d.xray.pid ? ', PID ' + d.xray.pid : '') + (portOk ? ', порт 1181 слушается' : ', порт 1181 закрыт')) : 'Xray остановлен');
 
@@ -876,6 +893,203 @@
     await subAutoAction({ interval: iv }, 'Автообновление подписок: ' + (labels[iv] || (iv + ' с')));
   }
 
+  /* ------------------------------------------------------------ app self-update */
+
+  function appUpdateStatusText(u) {
+    if (!u) return 'Статус обновлений недоступен.';
+    if (u.running) {
+      if (u.running_kind === 'manual') return 'Устанавливается обновление из GitHub… Панель перезапустится автоматически.';
+      if (u.running_kind === 'check') return 'Проверка обновлений…';
+      return 'Автообновление: проверка и установка обновления…';
+    }
+    var parts = [];
+    if (u.check_error) parts.push('Не удалось проверить обновления: ' + u.check_error + '.');
+    if (u.available) {
+      parts.push('Доступно обновление: ' + (u.local_version || '?') + ' → ' + (u.remote_version || '?') + '.');
+    } else if (u.last_check && !u.check_error) {
+      parts.push('Установлена последняя версия' + (u.remote_version ? ' (' + u.remote_version + ')' : '') + '.');
+    } else if (!u.last_check) {
+      parts.push('Проверка ещё не выполнялась.');
+    }
+    if (u.last_run) {
+      if (u.last_status === 'ok') parts.push('Обновлено ' + fmtTime(u.last_run) + (u.last_to ? ' до ' + u.last_to : '') + '.');
+      else if (u.last_status === 'error') parts.push('Ошибка обновления ' + fmtTime(u.last_run) + (u.last_error ? ': ' + u.last_error : '') + '.');
+    }
+    if (u.enabled) {
+      var nr = Number(u.next_check || 0), now = Number(u.now || 0);
+      if (nr > 0 && now > 0) {
+        if (nr <= now + 1) parts.push('Автопроверка запланирована на ближайшие 10 минут.');
+        else parts.push('Следующая автопроверка: ' + fmtTime(nr) + '.');
+      }
+    } else {
+      parts.push('Автообновление выключено.');
+    }
+    return parts.join(' ');
+  }
+
+  function renderAppUpdate() {
+    var u = S.appUpdate || {};
+    var verEl = $('appUpdateVersion'), st = $('appUpdateStatus');
+    if (verEl) verEl.textContent = 'v' + (u.local_version || '—');
+    if (st) {
+      st.textContent = appUpdateStatusText(u);
+      st.className = 'auto-status' +
+        ((u.available && !u.running) ? ' is-ok' : '') +
+        (((u.check_error || (u.last_status === 'error' && u.last_run)) && !u.running) ? ' is-bad' : '');
+    }
+    var cb = $('appUpdateEnabled'), sel = $('appUpdateInterval'), chk = $('appUpdateCheckBtn'), run = $('appUpdateRunBtn');
+    if (cb) { cb.checked = !!u.enabled; cb.disabled = !!S.appUpdateBusy || !!u.running; }
+    if (sel) {
+      var iv = String(u.interval || 21600);
+      sel.value = iv;
+      if (sel.value !== iv) sel.value = '21600';
+      sel.disabled = !!S.appUpdateBusy || !!u.running;
+    }
+    if (chk) {
+      chk.disabled = !!S.appUpdateBusy || !!u.running;
+      chk.textContent = (S.appUpdateBusy && S.appUpdateAction === 'check') ? 'Проверяю…' : 'Проверить обновления';
+    }
+    if (run) {
+      run.disabled = !!S.appUpdateBusy || !!u.running || !u.available;
+      run.textContent = (u.running && u.running_kind === 'manual') ? 'Обновляю…' : 'Обновить панель';
+    }
+  }
+
+  async function loadAppUpdate(silent) {
+    if (!S.authed) return null;
+    try {
+      var d = await api('update');
+      var prev = S.appUpdate || {};
+      S.appUpdate = d;
+      var base = S.appUpdateBase;
+      if (!base && d.local_version) { S.appUpdateBase = d.local_version; base = d.local_version; }
+      if (prev.running && !d.running) S.appUpdateFastUntil = 0;
+      if (base && d.local_version && d.local_version !== base && !d.running && !S.appUpdateReloading) {
+        S.appUpdateReloading = true;
+        toast('Панель обновлена до ' + d.local_version + '. Перезагружаю…', 'ok');
+        renderAppUpdate();
+        setTimeout(function () { location.reload(); }, 1200);
+        return d;
+      }
+      if (prev.running && !d.running && d.last_run !== (prev.last_run || 0)) {
+        if (d.last_status === 'error') toast('Не удалось обновить панель: ' + (d.last_error || 'ошибка'), 'err');
+        else if (d.last_status === 'ok') toast('Обновление панели завершено', 'ok');
+      }
+      renderAppUpdate();
+      syncAppUpdatePoll();
+      return d;
+    } catch (e) {
+      if (!silent && !e.unauthorized && !e.network) toast(e.message || 'Не удалось получить статус обновлений', 'err');
+      return null;
+    }
+  }
+
+  function syncAppUpdatePoll() {
+    if (!S.authed) return;
+    var u = S.appUpdate || {};
+    var need = !!u.running || (S.appUpdateFastUntil > Date.now());
+    if (need && !S.updateTimer) {
+      S.updateTimer = setInterval(function () {
+        if (S.authed && !document.hidden) loadAppUpdate(true);
+      }, 2500);
+    } else if (!need && S.updateTimer) {
+      clearInterval(S.updateTimer);
+      S.updateTimer = null;
+    }
+  }
+
+  async function checkAppUpdate() {
+    if (S.appUpdateBusy) return;
+    S.appUpdateBusy = true;
+    S.appUpdateAction = 'check';
+    renderAppUpdate();
+    try {
+      var d = await api('update/check', { method: 'POST', body: {} });
+      if (d.app_update) S.appUpdate = d.app_update;
+      if (!S.appUpdateBase && S.appUpdate && S.appUpdate.local_version) S.appUpdateBase = S.appUpdate.local_version;
+      if (S.appUpdate && S.appUpdate.available) toast('Доступно обновление: ' + (S.appUpdate.remote_version || ''), 'ok');
+      else toast('Обновлений нет — установлена последняя версия', 'ok');
+    } catch (e) {
+      if (!e.unauthorized) {
+        toast(e.message || 'Не удалось проверить обновления', 'err');
+        if (e.data && e.data.app_update) S.appUpdate = e.data.app_update;
+        else { try { S.appUpdate = await api('update'); } catch (e2) {} }
+      }
+    } finally {
+      S.appUpdateBusy = false;
+      S.appUpdateAction = '';
+      renderAppUpdate();
+      syncAppUpdatePoll();
+    }
+  }
+
+  async function runAppUpdate() {
+    if (S.appUpdateBusy) return;
+    var u = S.appUpdate || {};
+    if (u.running) { toast('Обновление уже выполняется', ''); return; }
+    if (!u.available) { toast('Обновлений нет', ''); return; }
+    if (!S.appUpdateBase && u.local_version) S.appUpdateBase = u.local_version;
+    S.appUpdateBusy = true;
+    S.appUpdateAction = 'run';
+    renderAppUpdate();
+    try {
+      var d = await api('update/run', { method: 'POST', body: {} });
+      if (d.app_update) S.appUpdate = d.app_update;
+      if (S.appUpdate) { S.appUpdate.running = true; S.appUpdate.running_kind = 'manual'; }
+      S.appUpdateFastUntil = Date.now() + 180000;
+      toast('Обновление запущено. Панель перезапустится автоматически…', 'ok');
+    } catch (e) {
+      if (!e.unauthorized) toast(e.message || 'Не удалось запустить обновление', 'err');
+    } finally {
+      S.appUpdateBusy = false;
+      S.appUpdateAction = '';
+      renderAppUpdate();
+      syncAppUpdatePoll();
+    }
+  }
+
+  async function setAppUpdateEnabled(enabled) {
+    enabled = !!enabled;
+    if (S.appUpdateBusy) return;
+    S.appUpdateBusy = true;
+    renderAppUpdate();
+    try {
+      var d = await api('update/auto', { method: 'POST', body: { enabled: enabled } });
+      if (d.app_update) S.appUpdate = d.app_update;
+      if (!S.appUpdateBase && S.appUpdate && S.appUpdate.local_version) S.appUpdateBase = S.appUpdate.local_version;
+      toast(enabled ? 'Автообновление панели включено' : 'Автообновление панели выключено', 'ok');
+      if (enabled) S.appUpdateFastUntil = Date.now() + 60000;
+      else S.appUpdateFastUntil = 0;
+    } catch (e) {
+      if (!e.unauthorized) toast(e.message || 'Не удалось изменить автообновление панели', 'err');
+    } finally {
+      S.appUpdateBusy = false;
+      renderAppUpdate();
+      syncAppUpdatePoll();
+    }
+  }
+
+  async function setAppUpdateInterval(sel) {
+    var iv = parseInt(sel.value, 10);
+    if (!isFinite(iv)) { renderAppUpdate(); return; }
+    if (S.appUpdateBusy) { renderAppUpdate(); return; }
+    var labels = { 3600: 'каждый час', 10800: 'каждые 3 часа', 21600: 'каждые 6 часов', 43200: 'каждые 12 часов', 86400: 'раз в сутки' };
+    S.appUpdateBusy = true;
+    renderAppUpdate();
+    try {
+      var d = await api('update/auto', { method: 'POST', body: { interval: iv } });
+      if (d.app_update) S.appUpdate = d.app_update;
+      toast('Автообновление панели: ' + (labels[iv] || (iv + ' с')), 'ok');
+      if (S.appUpdate && S.appUpdate.enabled) S.appUpdateFastUntil = Date.now() + 60000;
+    } catch (e) {
+      if (!e.unauthorized) toast(e.message || 'Не удалось изменить интервал обновления панели', 'err');
+    } finally {
+      S.appUpdateBusy = false;
+      renderAppUpdate();
+      syncAppUpdatePoll();
+    }
+  }
+
   function renderServers() {
     renderAutoSelect();
     renderSubAuto();
@@ -1207,6 +1421,10 @@
     if ($('autoRunBtn')) $('autoRunBtn').addEventListener('click', function () { runAutoNow(); });
     if ($('subAutoEnabled')) $('subAutoEnabled').addEventListener('change', function () { setSubAutoEnabled(!!this.checked); });
     if ($('subAutoInterval')) $('subAutoInterval').addEventListener('change', function () { setSubAutoInterval(this); });
+    if ($('appUpdateEnabled')) $('appUpdateEnabled').addEventListener('change', function () { setAppUpdateEnabled(!!this.checked); });
+    if ($('appUpdateInterval')) $('appUpdateInterval').addEventListener('change', function () { setAppUpdateInterval(this); });
+    if ($('appUpdateCheckBtn')) $('appUpdateCheckBtn').addEventListener('click', function () { checkAppUpdate(); });
+    if ($('appUpdateRunBtn')) $('appUpdateRunBtn').addEventListener('click', function () { runAppUpdate(); });
     document.addEventListener('change', function (ev) {
       var t = ev.target;
       if (t && t.hasAttribute && t.hasAttribute('data-auto-pick')) {

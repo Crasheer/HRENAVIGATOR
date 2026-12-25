@@ -200,8 +200,9 @@ validate_ipv4() {
 resolve_source
 PKG="$SRC/router/opt/etc/hrenvpn-xray"
 INIT_SRC="$SRC/router/opt/etc/init.d/S99hrenvpn-xray"
+VER_SRC="$SRC/VERSION"
 
-for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh \
+for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh update.sh \
          ndm_auth.php vless_parse.awk panel.conf lighttpd.conf.in; do
     [ -f "$PKG/$f" ] || die "missing package file: router/opt/etc/hrenvpn-xray/$f"
 done
@@ -210,6 +211,7 @@ for f in index.html app.js style.css; do
     [ -f "$PKG/www/$f" ] || die "missing package file: www/$f"
 done
 [ -f "$INIT_SRC" ] || die "missing package file: router/opt/etc/init.d/S99hrenvpn-xray"
+[ -f "$VER_SRC" ] || die "missing package file: VERSION"
 
 # XKeen + Xray must already be installed (step 1 in README).
 [ -d "$XRAY_CFG" ] && [ -f "$XRAY_CFG/04_outbounds.json" ] \
@@ -248,7 +250,7 @@ BACKUP_DIR="$DEST/backups/install-$STAMP"
 [ -d "$BACKUP_DIR" ] && BACKUP_DIR="$BACKUP_DIR-$$"
 mkdir -p "$BACKUP_DIR" || die "cannot create backup directory"
 chmod 700 "$BACKUP_DIR"
-for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh \
+for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh update.sh VERSION \
          ndm_auth.php vless_parse.awk panel.conf lighttpd.conf.in lighttpd.conf; do
     [ -f "$DEST/$f" ] && cp -p "$DEST/$f" "$BACKUP_DIR/$f" 2>/dev/null || true
 done
@@ -271,9 +273,10 @@ install_file() { # $1 source, $2 target, $3 mode
 }
 
 # Services and helpers. state.json and backups are never overwritten.
-for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh; do
+for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh update.sh; do
     install_file "$PKG/$f" "$DEST/$f" 755
 done
+install_file "$VER_SRC" "$DEST/VERSION" 644
 
 # NDMS auth endpoint follows the LAN IP from panel.conf (default is 192.168.1.1).
 sed "s|^HX_NDM_AUTH_URL=.*|HX_NDM_AUTH_URL=\"http://$HX_LISTEN_IP/auth\"|" \
@@ -342,11 +345,12 @@ add_cron "*/2 * * * *" "/opt/etc/hrenvpn-xray/ip-sync.sh"
 add_cron "* * * * *" "/opt/etc/hrenvpn-xray/auto-select.sh"
 add_cron "* * * * *" "/opt/etc/hrenvpn-xray/watchdog.sh"
 add_cron "* * * * *" "/opt/etc/hrenvpn-xray/sub-refresh.sh"
+add_cron "*/10 * * * *" "/opt/etc/hrenvpn-xray/update.sh auto"
 chmod 600 "$CRON_FILE"
 
 say "-- Syntax checks"
 "$LIGHTTPD" -tt -f "$DEST/lighttpd.conf" >/dev/null 2>&1 || die "lighttpd.conf failed validation"
-for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh; do
+for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh update.sh; do
     sh -n "$DEST/$f" || die "syntax error in $f"
 done
 sh -n "$DEST/cgi-bin/api.sh" || die "syntax error in api.sh"
@@ -369,5 +373,5 @@ say "Panel URL:   http://$HX_LISTEN_IP:$HX_LISTEN_PORT/"
 say "Login:       Keenetic web UI credentials (NDMS), LAN access only"
 say "Logs:        $LOGDIR/panel.log, $LOGDIR/lighttpd-error.log, /opt/var/log/xray/error.log"
 say "Backups:     $DEST/backups/"
-say "Cron:        ip-sync (2 min), auto-select, watchdog, sub-refresh (every minute)"
+say "Cron:        ip-sync (2 min), auto-select, watchdog, sub-refresh (every minute), self-update (every 10 min)"
 say "Settings:    $DEST/panel.conf"

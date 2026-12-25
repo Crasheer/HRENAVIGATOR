@@ -162,7 +162,8 @@ case "$ROUTE" in
             --argjson subs "$subs" --argjson avail "$avail" --argjson total "$total" \
             --argjson disk "$disk" --argjson uptime "$up" --arg load "$load" --argjson now "$(now_ts)" \
             --arg user "$HX_SESSION_USER" --argjson stale "$stale" --arg uplink "$uplink" \
-            '{ok:true, xray:{running:$running, pid:$pid, port_1181:$port}, active_server:$active, active_sub:$active_sub,
+            --arg version "$(hx_app_version)" \
+            '{ok:true, version:$version, xray:{running:$running, pid:$pid, port_1181:$port}, active_server:$active, active_sub:$active_sub,
               active_stale:$stale,
               uplink_iface:$uplink,
               subscriptions:$subs, system:{mem_available_kb:$avail, mem_total_kb:$total, opt_free_kb:$disk, uptime_s:$uptime, load:$load},
@@ -171,6 +172,82 @@ case "$ROUTE" in
         ;;
     traffic)
         hx_ok "$(hx_traffic_json)"
+        exit 0
+        ;;
+    update)
+        hx_ok "$(hx_app_update_json)"
+        exit 0
+        ;;
+    update/check)
+        [ "$METHOD" = "POST" ] || { hx_fail "405 Method Not Allowed" "Используйте POST"; exit 0; }
+        hx_body || { hx_fail "400 Bad Request" "Некорректный запрос"; exit 0; }
+        if hx_app_update_running_kind >/dev/null 2>&1; then
+            hx_fail "409 Conflict" "Обновление уже выполняется"; exit 0
+        fi
+        hx_app_update_check; _urc=$?
+        _au=$(hx_app_update_json)
+        if [ "$_urc" = "0" ]; then
+            hx_log "app update check local=$(hx_app_version) remote=$(printf '%s' "$_au" | jq -r '.remote_version // ""' 2>/dev/null) available=$(printf '%s' "$_au" | jq -r '.available // false' 2>/dev/null)"
+            hx_ok "$(jq -cn --argjson upd "$_au" '{ok:true, app_update:$upd}')"
+        elif [ "$_urc" = "2" ]; then
+            hx_fail "500 Internal Server Error" "${APP_UPDATE_ERR:-Не удалось сохранить состояние}" "$(jq -cn --argjson upd "$_au" '{app_update:$upd}')"
+        else
+            hx_fail "502 Bad Gateway" "${APP_UPDATE_ERR:-Не удалось проверить обновления}" "$(jq -cn --argjson upd "$_au" '{app_update:$upd}')"
+        fi
+        exit 0
+        ;;
+    update/run)
+        [ "$METHOD" = "POST" ] || { hx_fail "405 Method Not Allowed" "Используйте POST"; exit 0; }
+        hx_body || { hx_fail "400 Bad Request" "Некорректный запрос"; exit 0; }
+        if ! hx_app_update_lock_acquire manual; then
+            hx_fail "409 Conflict" "Обновление уже выполняется"; exit 0
+        fi
+        ( HX_UPDATE_LOCK_HELD=1 /opt/etc/hrenvpn-xray/update.sh install >/dev/null 2>&1 & )
+        hx_log "app update requested by $HX_SESSION_USER"
+        _au=$(hx_app_update_json)
+        hx_ok "$(jq -cn --argjson upd "$_au" '{ok:true, started:true, app_update:$upd}')"
+        exit 0
+        ;;
+    update/auto)
+        [ "$METHOD" = "POST" ] || { hx_fail "405 Method Not Allowed" "Используйте POST"; exit 0; }
+        hx_body || { hx_fail "400 Bad Request" "Некорректный запрос"; exit 0; }
+        has_en=$(printf '%s' "$HX_BODY" | jq -r 'has("enabled")' 2>/dev/null)
+        has_iv=$(printf '%s' "$HX_BODY" | jq -r 'has("interval")' 2>/dev/null)
+        [ "$has_en" = "true" ] || [ "$has_iv" = "true" ] || { hx_fail "400 Bad Request" "Некорректный запрос"; exit 0; }
+        en=""; iv=""
+        if [ "$has_en" = "true" ]; then
+            en=$(printf '%s' "$HX_BODY" | jq -r 'if (.enabled | type) == "boolean" then (.enabled | tostring) else "bad" end' 2>/dev/null)
+            case "$en" in true|false) ;; *) hx_fail "400 Bad Request" "Некорректное значение"; exit 0 ;; esac
+        fi
+        if [ "$has_iv" = "true" ]; then
+            iv=$(printf '%s' "$HX_BODY" | jq -r 'if (.interval | type) == "number" and (.interval == (.interval | floor)) then (.interval | tostring) else "bad" end' 2>/dev/null)
+            case "$iv" in 3600|10800|21600|43200|86400) ;; *) hx_fail "400 Bad Request" "Недопустимый интервал"; exit 0 ;; esac
+        fi
+        if ! hx_lock; then hx_fail "503 Service Unavailable" "Панель занята, повторите"; exit 0; fi
+        ts=$(now_ts); tmp="$HX_RUN/appauto.$$.json"; save_ok=0
+        if jq --argjson ts "$ts" --arg en "$en" --arg iv "$iv" '
+            (.app_update // {}) as $a |
+            (if $en != "" then ($en == "true") else ($a.enabled // false) end) as $newen |
+            (if $iv != "" then ($iv | tonumber) else ($a.interval // 21600) end) as $newiv |
+            .app_update = ($a + {enabled:$newen, interval:$newiv}) | .updated = $ts' "$HX_STATE" > "$tmp" 2>/dev/null \
+            && cat "$tmp" | hx_state_save; then
+            save_ok=1
+        fi
+        rm -f "$tmp"
+        if [ "$save_ok" != "1" ]; then
+            hx_unlock
+            hx_fail "500 Internal Server Error" "Не удалось сохранить состояние"
+            exit 0
+        fi
+        newen=$(jq -r '.app_update.enabled // false' "$HX_STATE" 2>/dev/null)
+        newiv=$(jq -r '.app_update.interval // 21600' "$HX_STATE" 2>/dev/null)
+        hx_unlock
+        hx_log "app update settings enabled=$newen interval=$newiv"
+        if [ "$newen" = "true" ]; then
+            ( /opt/etc/hrenvpn-xray/update.sh auto >/dev/null 2>&1 & )
+        fi
+        _au=$(hx_app_update_json)
+        hx_ok "$(jq -cn --argjson upd "$_au" '{ok:true, app_update:$upd}')"
         exit 0
         ;;
     servers)

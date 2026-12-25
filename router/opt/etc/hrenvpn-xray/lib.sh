@@ -37,6 +37,15 @@ HX_SUB_AUTO_UA="Happ/3.1.0"
 HX_HWID_FILE="$HX_DIR/router_hwid"
 HX_DEVICE_MODEL="Netcraze Ultra"
 HX_DEVICE_OS="KeeneticOS"
+HX_VERSION_FILE="$HX_DIR/VERSION"
+
+# Self-update source (public GitHub repository).
+HX_APP_REPO="Crasheer/HRENAVIGATOR"
+HX_APP_BRANCH="main"
+HX_APP_VERSION_URL="https://raw.githubusercontent.com/$HX_APP_REPO/$HX_APP_BRANCH/VERSION"
+HX_APP_TARBALL_URL="https://github.com/$HX_APP_REPO/archive/refs/heads/$HX_APP_BRANCH.tar.gz"
+HX_APP_UPDATE_LOCK="$HX_RUN/app-update.lock"
+HX_APP_UPDATE_STALE="${HX_APP_UPDATE_STALE:-900}"
 
 mkdir -p "$HX_RUN" "$HX_SESS_DIR" "$HX_LOG_DIR" "$HX_BACKUPS" 2>/dev/null
 chmod 700 "$HX_RUN" "$HX_SESS_DIR" 2>/dev/null
@@ -49,6 +58,15 @@ hx_log() {
             tail -c 262144 "$HX_PANEL_LOG" > "$HX_PANEL_LOG.tmp" 2>/dev/null && mv "$HX_PANEL_LOG.tmp" "$HX_PANEL_LOG"
         fi
     fi
+}
+
+hx_app_version() {
+    _ver=""
+    if [ -f "$HX_VERSION_FILE" ]; then
+        _ver=$(tr -d '\r\n' < "$HX_VERSION_FILE" 2>/dev/null | tr -cd 'A-Za-z0-9._+-' | cut -c1-40)
+    fi
+    [ -n "$_ver" ] || _ver="0.0.0"
+    printf '%s' "$_ver"
 }
 
 rand_hex() { # $1 = length; alphanumeric token from /dev/urandom

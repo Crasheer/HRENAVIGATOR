@@ -536,6 +536,176 @@ hx_sub_auto_json() { # normalized public sub_auto status object for /servers and
         || printf '%s' '{"enabled":false,"interval":21600,"last_run":0,"last_status":"","last_error":"","last_trigger":"","last_ok":0,"last_fail":0,"last_total":0,"run_requested":0,"running":false,"running_kind":"","now":0,"next_run":0}'
 }
 
+# ---------------------------------------------------------------- panel self-update (GitHub)
+
+hx_app_version_valid() { # $1 = version string
+    case "${1:-}" in
+        ''|*[!A-Za-z0-9._+-]*) return 1 ;;
+    esac
+    [ "${#1}" -le 40 ]
+}
+
+hx_app_update_interval() {
+    _aiv=$(jq -r '.app_update.interval // 21600' "$HX_STATE" 2>/dev/null)
+    case "$_aiv" in 3600|10800|21600|43200|86400) ;; *) _aiv=21600 ;; esac
+    printf '%s' "$_aiv"
+}
+
+hx_app_update_due() { # rc 0 if auto-update is enabled and due (or a newer version is known)
+    _aden=$(jq -r '.app_update.enabled // false' "$HX_STATE" 2>/dev/null)
+    [ "$_aden" = "true" ] || return 1
+    _aav=$(jq -r '.app_update.available // false' "$HX_STATE" 2>/dev/null)
+    [ "$_aav" = "true" ] && return 0
+    _alast=$(jq -r '.app_update.last_check // 0' "$HX_STATE" 2>/dev/null)
+    case "$_alast" in ''|*[!0-9]*) _alast=0 ;; esac
+    [ "$_alast" -gt 0 ] || return 0
+    _aiv=$(hx_app_update_interval)
+    _anow=$(now_ts)
+    [ $((_anow - _alast)) -ge "$_aiv" ]
+}
+
+hx_app_update_lock_fresh() {
+    [ -d "$HX_APP_UPDATE_LOCK" ] || return 1
+    _alts=$(cat "$HX_APP_UPDATE_LOCK/ts" 2>/dev/null || echo 0)
+    case "$_alts" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_alts" -gt 0 ] || return 1
+    [ $(( $(now_ts) - _alts )) -le "$HX_APP_UPDATE_STALE" ] 2>/dev/null
+}
+
+hx_app_update_running_kind() { # prints check|manual|auto when an update worker is active
+    hx_app_update_lock_fresh || return 1
+    _akind=$(cat "$HX_APP_UPDATE_LOCK/kind" 2>/dev/null | tr -cd 'a-z' | cut -c1-16)
+    [ -n "$_akind" ] || _akind="update"
+    printf '%s' "$_akind"
+    return 0
+}
+
+hx_app_update_lock_acquire() { # $1 = kind (check|manual|auto); nonblocking with stale cleanup
+    _anew="${1:-auto}"
+    _alk="$HX_APP_UPDATE_LOCK"
+    if mkdir "$_alk" 2>/dev/null; then
+        now_ts > "$_alk/ts" 2>/dev/null
+        printf '%s' "$_anew" > "$_alk/kind" 2>/dev/null
+        return 0
+    fi
+    _alts=$(cat "$_alk/ts" 2>/dev/null || echo 0)
+    case "$_alts" in ''|*[!0-9]*) _alts=0 ;; esac
+    if [ "$_alts" = "0" ] || [ $(( $(now_ts) - _alts )) -gt "$HX_APP_UPDATE_STALE" ] 2>/dev/null; then
+        rm -rf "$_alk" 2>/dev/null
+        if mkdir "$_alk" 2>/dev/null; then
+            now_ts > "$_alk/ts" 2>/dev/null
+            printf '%s' "$_anew" > "$_alk/kind" 2>/dev/null
+            return 0
+        fi
+    fi
+    return 1
+}
+
+hx_app_update_lock_touch() {
+    [ -d "$HX_APP_UPDATE_LOCK" ] && now_ts > "$HX_APP_UPDATE_LOCK/ts" 2>/dev/null || true
+}
+
+hx_app_update_lock_release() {
+    rm -rf "$HX_APP_UPDATE_LOCK" 2>/dev/null || true
+}
+
+hx_app_update_fetch_remote() { # prints remote VERSION; sets APP_UPDATE_ERR on failure
+    APP_UPDATE_ERR=""
+    _aremote=""
+    if command -v curl >/dev/null 2>&1; then
+        _aremote=$(curl -fsSL --connect-timeout 6 --max-time 20 "$HX_APP_VERSION_URL" 2>/dev/null)
+    fi
+    if [ -z "$_aremote" ] && command -v wget >/dev/null 2>&1; then
+        _avtmp="$HX_RUN/app-version.$$"
+        if wget -q -T 12 -O "$_avtmp" "$HX_APP_VERSION_URL" 2>/dev/null; then
+            _aremote=$(cat "$_avtmp" 2>/dev/null)
+        fi
+        rm -f "$_avtmp" 2>/dev/null || true
+    fi
+    _aremote=$(printf '%s' "$_aremote" | tr -d '\r\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    if ! hx_app_version_valid "$_aremote"; then
+        APP_UPDATE_ERR="GitHub недоступен или версия не найдена"
+        return 1
+    fi
+    printf '%s' "$_aremote"
+    return 0
+}
+
+hx_app_update_check() { # rc 0 ok, 1 fetch error, 2 state save error; result in state.app_update
+    _acl=$(hx_app_version)
+    _acr=""
+    _ace=""
+    _acok=0
+    if _acr=$(hx_app_update_fetch_remote); then
+        _acok=1
+        _acavail=false
+        [ "$_acr" != "$_acl" ] && _acavail=true
+    else
+        _ace="${APP_UPDATE_ERR:-Не удалось проверить обновления}"
+        _acavail=""
+    fi
+    _acts=$(now_ts)
+    _acsaved=0
+    if hx_lock; then
+        if jq --argjson ts "$_acts" --arg remote "$_acr" --arg err "$_ace" --arg avail "$_acavail" '
+            (.app_update // {}) as $a |
+            (if $remote != "" then {last_check:$ts, remote_version:$remote, available:($avail == "true"), check_error:""}
+             else {last_check:$ts, check_error:$err} end) as $chk |
+            .app_update = ($a + $chk) | .updated = $ts' "$HX_STATE" | hx_state_save; then
+            _acsaved=1
+        fi
+        hx_unlock
+    fi
+    if [ "$_acsaved" != "1" ]; then
+        APP_UPDATE_ERR="Не удалось сохранить состояние"
+        return 2
+    fi
+    if [ "$_acok" = "1" ]; then
+        return 0
+    fi
+    APP_UPDATE_ERR="$_ace"
+    return 1
+}
+
+hx_app_update_json() { # normalized public app_update status object
+    _aurun=false
+    _aukind=""
+    if _aukind=$(hx_app_update_running_kind); then
+        _aurun=true
+    else
+        _aukind=""
+    fi
+    _aulocal=$(hx_app_version)
+    jq -c --arg local "$_aulocal" --argjson running "$_aurun" --arg kind "$_aukind" --argjson now "$(now_ts)" --arg repo "$HX_APP_REPO" --arg branch "$HX_APP_BRANCH" '
+        (.app_update // {}) as $a |
+        ($a.enabled // false) as $en |
+        ($a.interval // 21600) as $iv |
+        ([3600,10800,21600,43200,86400] | index($a.interval // 21600) != null) as $iv_ok |
+        ($a.last_check // 0) as $lc |
+        {
+          enabled:$en,
+          interval:(if $iv_ok then $iv else 21600 end),
+          local_version:$local,
+          remote_version:($a.remote_version // ""),
+          available:($a.available // false),
+          last_check:$lc,
+          check_error:($a.check_error // ""),
+          last_run:($a.last_run // 0),
+          last_status:($a.last_status // ""),
+          last_error:($a.last_error // ""),
+          last_trigger:($a.last_trigger // ""),
+          last_from:($a.last_from // ""),
+          last_to:($a.last_to // ""),
+          running:$running,
+          running_kind:$kind,
+          now:$now,
+          repo:$repo,
+          branch:$branch,
+          next_check:(if $en then (if $lc > 0 then ($lc + (if $iv_ok then $iv else 21600 end)) else $now end) else 0 end)
+        }' "$HX_STATE" 2>/dev/null \
+        || printf '{"enabled":false,"interval":21600,"local_version":"%s","remote_version":"","available":false,"last_check":0,"check_error":"","last_run":0,"last_status":"","last_error":"","last_trigger":"","last_from":"","last_to":"","running":false,"running_kind":"","now":0,"repo":"%s","branch":"%s","next_check":0}' "$_aulocal" "$HX_APP_REPO" "$HX_APP_BRANCH"
+}
+
 hx_subs_refresh() { # $1 optional subscription id ("" = all); caller holds refresh lock.
     # 0 done (REFRESH_JSON set), 1 no targeting subscriptions, 2 state save failed, 3 state lock busy
     _sr_want="${1:-}"

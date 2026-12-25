@@ -272,6 +272,33 @@
         </div>
       </div>
 
+      <div class="card auto-card" id="appUpdateCard">
+        <div class="auto-main">
+          <div class="eyebrow">Обновление панели</div>
+          <div class="auto-title">HRENAVIGATOR <span id="appUpdateVersion">—</span></div>
+          <div class="auto-status" id="appUpdateStatus">Проверка обновлений…</div>
+        </div>
+        <div class="auto-controls">
+          <label class="switch-wrap" title="Автоматически проверять и устанавливать обновления панели из GitHub">
+            <input id="appUpdateEnabled" type="checkbox">
+            <span class="switch-slider"></span>
+            <span class="switch-label-text">Автообновление</span>
+          </label>
+          <label class="auto-interval-wrap" for="appUpdateInterval">
+            <span class="auto-interval-label">Проверять</span>
+            <select class="input auto-interval-select" id="appUpdateInterval" title="Как часто проверять обновления панели">
+              <option value="3600">каждый час</option>
+              <option value="10800">каждые 3 часа</option>
+              <option value="21600">каждые 6 часов</option>
+              <option value="43200">каждые 12 часов</option>
+              <option value="86400">раз в сутки</option>
+            </select>
+          </label>
+          <button class="btn btn-outline btn-sm" id="appUpdateCheckBtn" type="button">Проверить обновления</button>
+          <button class="btn btn-lime btn-sm" id="appUpdateRunBtn" type="button" disabled>Обновить панель</button>
+        </div>
+      </div>
+
       <div class="card">
         <h3 class="card-title">Провайдер для Xray (uplink)</h3>
         <p class="muted">Интерфейс, через который Xray подключается к VLESS-серверам (в авто-профиле — ко всем его VLESS outbounds). Если оставить «Авто», используется маршрут роутера по умолчанию (сейчас это может быть туннель/WireGuard).</p>
@@ -319,7 +346,7 @@
 
   <footer class="footer">
     <div class="container footer-inner">
-      <span>HRENAVIGATOR · лёгкая панель Xray для Keenetic</span>
+      <span>HRENAVIGATOR<span id="footerVersion"></span> · лёгкая панель Xray для Keenetic</span>
       <span id="footerActive">—</span>
     </div>
   </footer>
