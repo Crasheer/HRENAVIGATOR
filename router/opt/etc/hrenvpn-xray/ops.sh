@@ -1,0 +1,1707 @@
+#!/bin/sh
+# hrenvpn-xray: Xray config generation, validation, apply, probe, ping.
+# Sourced by api.sh after lib.sh.
+
+# ---------------------------------------------------------------- outbound builder
+
+hx_uplink_iface() { # echoes configured uplink interface name or empty
+    jq -r '.uplink_iface // ""' "$HX_STATE" 2>/dev/null
+}
+
+# --- DNS resolution for outbound server addresses ----------------------------
+# Xray resolves the "vnext.address" domain through the router resolver
+# (/etc/resolv.conf -> 127.0.0.1). When Keenetic Proxy0 is the default route
+# and is being reordered/toggled, that resolver path can transiently loop or
+# fail, which broke both fresh panel probes and new Xray connections to Fin.
+# Resolve over the configured uplink (DoH via ppp0/ppp1) and pin the IPv4 in
+# the temporary probe / applied outbound; SNI and Host stay the original domain.
+
+hx_is_ipv4() {
+    case "$1" in
+        ''|*[!0-9.]*|.*|*.|*..*) return 1 ;;
+    esac
+    _oldifs=$IFS
+    IFS=.
+    set -- $1
+    IFS=$_oldifs
+    [ "$#" -eq 4 ] || return 1
+    for _o in "$@"; do
+        case "$_o" in ''|*[!0-9]*) return 1 ;; esac
+        [ "${#_o}" -le 3 ] || return 1
+        [ "$_o" -le 255 ] 2>/dev/null || return 1
+    done
+    return 0
+}
+
+hx_doh_lookup() { # host iface doh-sni doh-ip path -> IPv4 on stdout
+    _dh_host="$1"; _dh_iface="$2"; _dh_sni="$3"; _dh_ip="$4"; _dh_path="$5"
+    _dh_url="https://$_dh_sni$_dh_path?name=$_dh_host&type=A"
+    if [ -n "$_dh_iface" ]; then
+        _dh_out=$(/opt/bin/curl -sS --interface "$_dh_iface" --connect-timeout 3 --max-time 6 \
+            --resolve "$_dh_sni:443:$_dh_ip" -H "accept: application/dns-json" "$_dh_url" 2>/dev/null) || return 1
+    else
+        _dh_out=$(/opt/bin/curl -sS --connect-timeout 3 --max-time 6 \
+            --resolve "$_dh_sni:443:$_dh_ip" -H "accept: application/dns-json" "$_dh_url" 2>/dev/null) || return 1
+    fi
+    _dh_a=$(printf '%s' "$_dh_out" | jq -r '[.Answer[]? | select(.type == 1) | .data] | .[0] // empty' 2>/dev/null)
+    hx_is_ipv4 "$_dh_a" || return 1
+    printf '%s' "$_dh_a"
+}
+
+hx_resolve_host() { # $1 host [$2 iface] -> IPv4 on stdout
+    _rh_host="$1"; _rh_iface="${2:-}"
+    [ -n "$_rh_host" ] || return 1
+    if hx_is_ipv4 "$_rh_host"; then printf '%s' "$_rh_host"; return 0; fi
+    case "$_rh_host" in *[!A-Za-z0-9._-]*) return 1 ;; esac
+    _rh_a=$(hx_doh_lookup "$_rh_host" "$_rh_iface" "cloudflare-dns.com" "1.1.1.1" "/dns-query" 2>/dev/null)
+    if hx_is_ipv4 "$_rh_a"; then printf '%s' "$_rh_a"; return 0; fi
+    _rh_a=$(nslookup "$_rh_host" 127.0.0.1 2>/dev/null | awk '
+        /^Name:/ { seen = 1; next }
+        seen && /^Address/ {
+            for (i = 1; i <= NF; i++) if ($i ~ /^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$/) { print $i; exit }
+        }')
+    if hx_is_ipv4 "$_rh_a"; then printf '%s' "$_rh_a"; return 0; fi
+    _rh_a=$(hx_doh_lookup "$_rh_host" "$_rh_iface" "dns.google" "8.8.8.8" "/resolve" 2>/dev/null)
+    if hx_is_ipv4 "$_rh_a"; then printf '%s' "$_rh_a"; return 0; fi
+    return 1
+}
+
+hx_build_outbound() { # $1 = descriptor JSON [$2 = resolved IPv4 override] -> outbound JSON on stdout
+    iface=$(hx_uplink_iface)
+    addr="${2:-}"
+    printf '%s' "$1" | jq -c --arg iface "$iface" --arg addr "$addr" '
+        . as $d |
+        (try ($d.extra // "{}" | fromjson) catch {}) as $raw |
+        (if (($raw | type) == "object") then $raw else {} end) as $ex |
+        ($ex + (if (($d.xPadding // "") != "") and (($ex.xPaddingBytes // null) == null)
+                then {xPaddingBytes: $d.xPadding} else {} end)) as $extra |
+        (if (($d.security // "reality") == "reality") then
+            {
+                security: "reality",
+                realitySettings: {
+                    serverName: $d.sni,
+                    fingerprint: (($d.fp // "") | if . == "" then "chrome" else . end),
+                    publicKey: $d.pbk,
+                    shortId: ($d.sid // ""),
+                    spiderX: (($d.spx // "") | if . == "" then "/" else . end)
+                }
+            }
+         else
+            {
+                security: "tls",
+                tlsSettings: ({
+                    serverName: (($d.sni // "") | if . == "" then $d.host else . end),
+                    allowInsecure: false
+                } + (if (($d.fp // "") != "") then {fingerprint: $d.fp} else {} end))
+            }
+         end) as $sec |
+        {
+            tag: "proxy",
+            protocol: "vless",
+            settings: {
+                vnext: [{
+                    address: (($addr // "") | if . != "" then . else $d.host end),
+                    port: ($d.port | tonumber),
+                    users: [{
+                        id: $d.uuid,
+                        encryption: (($d.encryption // "") | if . == "" then "none" else . end),
+                        flow: ($d.flow // "")
+                    }]
+                }]
+            },
+            streamSettings: ((
+                if $d.type == "xhttp" then
+                    { network: "xhttp" } + $sec + {
+                        xhttpSettings: ({
+                            host: ($d.hostHeader // ""),
+                            path: (($d.path // "") | if . == "" then "/" else . end),
+                            mode: (($d.mode // "") | if . == "" then "auto" else . end),
+                            extra: $extra
+                        } | with_entries(select(.key == "extra" or .value != "")))
+                    }
+                else
+                    { network: "tcp" } + $sec + {
+                        tcpSettings: { header: { type: "none" } }
+                    }
+                end
+            ) + (if $iface != "" then {sockopt: {interface: $iface}} else {} end))
+        }
+    '
+}
+
+hx_outbounds_file() { # stdin: proxy outbound JSON -> full outbounds config
+    jq -s -c '{outbounds: [.[0], {tag:"direct", protocol:"freedom"}, {tag:"block", protocol:"blackhole", settings:{response:{type:"http"}}}]}'
+}
+
+hx_is_auto() { # $1 = server JSON; rc 0 if this is an Auto (balancer) profile
+    printf '%s' "$1" | jq -e '(.kind // "") == "auto" or (.type // "") == "auto"' >/dev/null 2>&1
+}
+
+hx_build_auto_config() { # $1 = auto server JSON -> canonical sparse config on stdout
+    # Starts from the provider's Auto item, keeps its outbounds/routing/observatory
+    # and injects the router uplink into every VLESS outbound. Router inbounds,
+    # DNS, log and policy files stay unchanged.
+    iface=$(hx_uplink_iface)
+    printf '%s' "$1" | jq -S -c --arg iface "$iface" '
+        (.config // {}) as $cfg |
+        {
+            outbounds: [ ($cfg.outbounds // [])[] |
+                if (type == "object" and (.protocol // "") == "vless" and $iface != "") then
+                    . as $o |
+                    (($o.streamSettings // {}) | if type == "object" then . else {} end) as $ss |
+                    $o + {streamSettings: ($ss + {sockopt: ((($ss.sockopt // {}) | if type == "object" then . else {} end) + {interface: $iface})})}
+                else . end
+            ],
+            routing: ($cfg.routing // null),
+            burstObservatory: ($cfg.burstObservatory // null),
+            observatory: ($cfg.observatory // null)
+        } | with_entries(select(.value != null))
+    '
+}
+
+hx_auto_outbounds_file() { # stdin: sparse auto config -> outbounds file
+    jq -c '{outbounds: .outbounds}'
+}
+
+hx_auto_extra_file() { # stdin: sparse auto config -> extra config file (routing/observatory)
+    jq -c 'del(.outbounds)'
+}
+
+hx_auto_valid() { # stdin: sparse auto config; rc 0 if usable balancer config
+    jq -e '
+        (.outbounds | type) == "array" and (.outbounds | length) > 0 and
+        ([.outbounds[] | select(type == "object" and (.protocol // "") == "vless")] | length) > 0 and
+        ((.routing.balancers // []) | type) == "array" and ((.routing.balancers // []) | length) > 0
+    ' >/dev/null 2>&1
+}
+
+# ---------------------------------------------------------------- Xray test
+
+hx_make_test_dir() { # $1 = outbounds file [$2 = optional auto extra file]; echoes temp dir
+    td=$(mktemp -d /tmp/hxcfg.XXXXXX) || return 1
+    for f in "$HX_XRAY_CFG"/*.json; do
+        [ -f "$f" ] || continue
+        b=$(basename "$f")
+        case "$b" in
+            04_outbounds.json|07_hx_auto.json) continue ;;
+        esac
+        cp "$f" "$td/$b"
+    done
+    cp "$1" "$td/04_outbounds.json"
+    if [ -n "${2:-}" ] && [ -f "${2:-}" ]; then
+        cp "$2" "$td/07_hx_auto.json"
+    fi
+    printf '%s' "$td"
+}
+
+hx_test_outbounds() { # $1 = outbounds file [$2 = optional auto extra file]; echoes sanitized output, returns rc
+    td=$(hx_make_test_dir "$1" "${2:-}") || { HX_TEST_OUT="tmp-error"; return 1; }
+    out=$("$HX_XRAY_BIN" run -test -confdir "$td" 2>&1)
+    rc=$?
+    rm -rf "$td"
+    HX_TEST_OUT=$(printf '%s' "$out" | sed 's/\x1b\[[0-9;]*m//g' | tail -n 12 | cut -c1-300)
+    return $rc
+}
+
+# ---------------------------------------------------------------- subscription fetch / parse
+
+hx_fetch_sub() { # $1 = url; sets SUB_FILE, SUB_ERR, SUB_HTTP
+    url="$1"
+    hwid=$(hx_router_hwid)
+    osv=$(hx_router_os_version)
+    SUB_HTTP="000"
+    SUB_ERR=""
+    SUB_FILE="$HX_RUN/sub.$$.txt"
+    raw="$HX_RUN/sub.$$.raw"
+    errf="$HX_RUN/sub.$$.err"
+    trim="$HX_RUN/sub.$$.trim"
+    b64="$HX_RUN/sub.$$.b64"
+    dec="$HX_RUN/sub.$$.dec"
+    : > "$SUB_FILE"
+    attempt=1
+    while [ "$attempt" -le 3 ]; do
+        rm -f "$raw" "$errf"
+        code=$(curl -sS -L --connect-timeout 8 --max-time 50 -A "$HX_SUB_UA" \
+            -H "X-HWID: $hwid" -H "X-Device-OS: $HX_DEVICE_OS" \
+            -H "X-Ver-OS: $osv" -H "X-Device-Model: $HX_DEVICE_MODEL" \
+            -o "$raw" -w '%{http_code}' "$url" 2>"$errf") || true
+        [ -n "$code" ] || code="000"
+        SUB_HTTP="$code"
+        sz=$(wc -c < "$raw" 2>/dev/null || echo 0)
+        if [ "$code" = "200" ] && [ "$sz" -gt 0 ]; then break; fi
+        case "$code" in
+            404|401|403) break ;;
+        esac
+        attempt=$((attempt + 1))
+        [ "$attempt" -le 3 ] && sleep 1
+    done
+
+    if [ "$SUB_HTTP" != "200" ]; then
+        case "$SUB_HTTP" in
+            503) SUB_ERR="Подписка временно недоступна (HTTP 503)" ;;
+            404) SUB_ERR="Подписка не найдена (HTTP 404)" ;;
+            401|403) SUB_ERR="Доступ к подписке запрещён (HTTP $SUB_HTTP)" ;;
+            000) SUB_ERR="Сервер подписки не отвечает" ;;
+            *) SUB_ERR="Ошибка загрузки подписки (HTTP $SUB_HTTP)" ;;
+        esac
+        rm -f "$raw" "$errf" "$trim" "$b64" "$dec"
+        return 1
+    fi
+
+    tr -d '\r\n\t ' < "$raw" > "$trim"
+    if grep -q 'vless://' "$trim"; then
+        cp "$trim" "$dec"
+    else
+        tr -- '-_' '+/' < "$trim" > "$b64"
+        n=$(wc -c < "$b64")
+        r=$((n % 4))
+        if [ "$r" -ne 0 ]; then
+            pad=$((4 - r))
+            printf '%*s' "$pad" '' | tr ' ' '=' >> "$b64"
+        fi
+        if ! base64 -d < "$b64" > "$dec" 2>/dev/null; then
+            SUB_ERR="Ответ подписки не декодируется (base64)"
+            rm -f "$raw" "$errf" "$trim" "$b64" "$dec"
+            return 1
+        fi
+    fi
+
+    grep -o 'vless://[^[:space:]]*' "$dec" 2>/dev/null | tr -d '\r' > "$SUB_FILE"
+    cnt=$(wc -l < "$SUB_FILE" 2>/dev/null || echo 0)
+    rm -f "$raw" "$errf" "$trim" "$b64" "$dec"
+    if [ "$cnt" -eq 0 ]; then
+        SUB_ERR="В ответе подписки нет VLESS-ссылок"
+        return 1
+    fi
+    return 0
+}
+
+hx_fetch_auto_config() { # $1 = url; sets SUB_AUTO_FILE (JSON array) or returns 1
+    # Happ/INCY user-agent makes the provider return the full Xray JSON profile
+    # list, including the "Авто" balancer config. This is a secondary request:
+    # its failure must not invalidate the regular VLESS link subscription.
+    url="$1"
+    hwid=$(hx_router_hwid)
+    osv=$(hx_router_os_version)
+    SUB_AUTO_FILE="$HX_RUN/auto.$$.json"
+    raw="$HX_RUN/auto.$$.raw"
+    errf="$HX_RUN/auto.$$.err"
+    : > "$SUB_AUTO_FILE"
+    code="000"
+    attempt=1
+    while [ "$attempt" -le 3 ]; do
+        rm -f "$raw" "$errf"
+        code=$(curl -sS -L --connect-timeout 8 --max-time 50 -A "$HX_SUB_AUTO_UA" \
+            -H "X-HWID: $hwid" -H "X-Device-OS: $HX_DEVICE_OS" \
+            -H "X-Ver-OS: $osv" -H "X-Device-Model: $HX_DEVICE_MODEL" \
+            -o "$raw" -w '%{http_code}' "$url" 2>"$errf") || true
+        [ -n "$code" ] || code="000"
+        if [ "$code" = "200" ] && [ -s "$raw" ]; then break; fi
+        case "$code" in
+            401|403|404) break ;;
+        esac
+        attempt=$((attempt + 1))
+        [ "$attempt" -le 3 ] && sleep 1
+    done
+    if [ "$code" = "200" ] && [ -s "$raw" ] && jq -e 'type == "array" and length > 0' "$raw" >/dev/null 2>&1; then
+        mv "$raw" "$SUB_AUTO_FILE" 2>/dev/null || cp "$raw" "$SUB_AUTO_FILE" 2>/dev/null
+        chmod 600 "$SUB_AUTO_FILE" 2>/dev/null
+        rm -f "$raw" "$errf"
+        return 0
+    fi
+    rm -f "$raw" "$errf"
+    return 1
+}
+
+hx_fetch_cleanup() { rm -f "$HX_RUN/sub.$$.txt" "${SUB_AUTO_FILE:-}" "$HX_RUN/auto.$$.raw" "$HX_RUN/auto.$$.err"; }
+
+hx_parse_links() { # $1 = links file -> JSONL descriptors
+    awk -f "$HX_DIR/vless_parse.awk" "$1" | while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        ok=$(printf '%s' "$line" | jq -r '.ok // false' 2>/dev/null)
+        if [ "$ok" = "true" ]; then
+            if ! printf '%s' "$line" | jq -e '(.extra // "{}") | fromjson | type == "object"' >/dev/null 2>&1; then
+                line=$(printf '%s' "$line" | jq -c '.ok = false | .reason = "invalid-extra"')
+            fi
+        fi
+        printf '%s\n' "$line"
+    done
+}
+
+hx_srv_id() { # $1 descriptor -> stable id by logical server (survives SNI/key rotation)
+    key=$(printf '%s' "$1" | jq -r '[(.name // ""),(.host // ""),(.port // ""),(.type // "")] | join("|")')
+    printf 's%s' "$(printf '%s' "$key" | sha256sum | cut -c1-12)"
+}
+
+hx_active_stale() { # echoes true|false: does the active server's current descriptor differ from what was applied?
+    a=$(jq -r '.active_server // ""' "$HX_STATE" 2>/dev/null)
+    [ -n "$a" ] || { echo false; return 0; }
+    srv=$(jq -c --arg id "$a" '[.subscriptions[].servers[] | select(.id == $id)][0] // empty' "$HX_STATE" 2>/dev/null)
+    [ -n "$srv" ] || { echo true; return 0; }
+    if hx_is_auto "$srv"; then
+        built=$(hx_build_auto_config "$srv" 2>/dev/null) || { echo true; return 0; }
+        printf '%s' "$built" | hx_auto_valid || { echo true; return 0; }
+    else
+        built=$(hx_build_outbound "$srv" 2>/dev/null) || { echo true; return 0; }
+    fi
+    fp=$(printf '%s' "$built" | sha256sum | cut -d' ' -f1)
+    afp=$(jq -r '.applied.fingerprint // ""' "$HX_STATE" 2>/dev/null)
+    aid=$(jq -r '.applied.server_id // ""' "$HX_STATE" 2>/dev/null)
+    if [ "$fp" = "$afp" ] && [ "$aid" = "$a" ]; then echo false; else echo true; fi
+}
+
+# Convert parsed JSONL to servers JSON array; prints array. Skips are dropped.
+hx_build_servers() { # $1 = parsed jsonl file
+    acc="[]"
+    while IFS= read -r d; do
+        [ -n "$d" ] || continue
+        ok=$(printf '%s' "$d" | jq -r '.ok // false')
+        [ "$ok" = "true" ] || continue
+        id=$(hx_srv_id "$d")
+        srv=$(printf '%s' "$d" | jq -c --arg id "$id" '
+            {
+                id: $id,
+                name: (if (.name // "") == "" then (.host + ":" + .port) else .name end),
+                host: .host,
+                port: (.port | tonumber),
+                uuid: .uuid,
+                flow: (.flow // ""),
+                security: .security,
+                type: .type,
+                sni: .sni,
+                fp: .fp,
+                pbk: .pbk,
+                sid: (.sid // ""),
+                spx: (.spx // "/"),
+                path: (.path // ""),
+                hostHeader: (.hostHeader // ""),
+                mode: (.mode // ""),
+                encryption: (.encryption // "none"),
+                extra: (.extra // "{}"),
+                xPadding: (.xPadding // ""),
+                ping: null,
+                ping_ts: 0
+            }')
+        acc=$(printf '%s' "$acc" | jq -c --argjson s "$srv" '. + [$s]')
+    done < "$1"
+    printf '%s' "$acc"
+}
+
+hx_build_auto_servers() { # $1 = auto subscription JSON array file -> JSON array of kind:"auto" servers
+    raw="$1"
+    if ! jq -e 'type == "array" and length > 0' "$raw" >/dev/null 2>&1; then
+        printf '[]'
+        return 0
+    fi
+    items="$HX_RUN/autoitems.$$.jsonl"
+    if ! jq -c '.[] | select(type == "object")' "$raw" > "$items" 2>/dev/null; then
+        rm -f "$items"
+        printf '[]'
+        return 0
+    fi
+    acc="[]"
+    while IFS= read -r item; do
+        [ -n "$item" ] || continue
+        if ! printf '%s' "$item" | jq -e '
+            ((.routing.balancers // []) | type == "array" and length > 0) and
+            ([.outbounds[]? | select(type == "object" and (.protocol // "") == "vless")] | length > 0)
+        ' >/dev/null 2>&1; then
+            continue
+        fi
+        name=$(printf '%s' "$item" | jq -r '.remarks // ""' 2>/dev/null | tr '\r\n\t' '   ' | sed 's/^ *//; s/ *$//')
+        [ -n "$name" ] || name="Авто"
+        targets=$(printf '%s' "$item" | jq -c '
+            ([.routing.balancers[]? | .selector[]? | select(type == "string")] | unique) as $sel |
+            if ($sel | length) > 0 then $sel
+            else [.outbounds[]? | select(type == "object" and (.protocol // "") == "vless" and (.tag // "") != "") | .tag]
+            end
+        ' 2>/dev/null) || targets='[]'
+        [ -n "$targets" ] || targets='[]'
+        id="s$(printf 'auto|%s' "$name" | sha256sum | cut -c1-12)"
+        if printf '%s' "$acc" | jq -e --arg id "$id" 'any(.[]; .id == $id)' >/dev/null 2>&1; then
+            continue
+        fi
+        srv=$(printf '%s' "$item" | jq -c --arg id "$id" --arg name "$name" --argjson targets "$targets" '
+            {
+                id: $id, kind: "auto", name: $name,
+                host: "auto", port: 0, type: "auto", security: "auto", sni: "",
+                targets: $targets, config: ., ping: null, ping_ts: 0
+            }')
+        [ -n "$srv" ] || continue
+        built=$(hx_build_auto_config "$srv" 2>/dev/null) || continue
+        printf '%s' "$built" | hx_auto_valid || continue
+        acc=$(printf '%s' "$acc" | jq -c --argjson s "$srv" '. + [$s]')
+    done < "$items"
+    rm -f "$items"
+    printf '%s' "$acc"
+}
+
+hx_summary_json() { # $1 = links file, $2 = servers json -> summary object
+    total=$(grep -c '^vless://' "$1" 2>/dev/null || echo 0)
+    parsed=$(awk -f "$HX_DIR/vless_parse.awk" "$1" 2>/dev/null | jq -s 'length' 2>/dev/null || echo 0)
+    cnt=$(printf '%s' "$2" | jq 'length')
+    jq -n --argjson total "$total" --argjson ok "$cnt" --argjson seen "$parsed" \
+        '{total:$total, supported:$ok, skipped:($total - $ok)}'
+}
+
+# ---------------------------------------------------------------- subscription refresh
+
+HX_REFRESH_STALE="${HX_REFRESH_STALE:-900}"
+
+hx_refresh_lock_acquire() { # nonblocking lock shared by manual and cron subscription refresh
+    _rl="$HX_RUN/sub-refresh.lock"
+    if mkdir "$_rl" 2>/dev/null; then
+        now_ts > "$_rl/ts" 2>/dev/null
+        return 0
+    fi
+    _rts=$(cat "$_rl/ts" 2>/dev/null || echo 0)
+    case "$_rts" in ''|*[!0-9]*) _rts=0 ;; esac
+    _rnow=$(now_ts)
+    if [ $((_rnow - _rts)) -gt "$HX_REFRESH_STALE" ] 2>/dev/null; then
+        rm -rf "$_rl" 2>/dev/null
+        if mkdir "$_rl" 2>/dev/null; then
+            now_ts > "$_rl/ts" 2>/dev/null
+            return 0
+        fi
+    fi
+    return 1
+}
+
+hx_refresh_lock_touch() { now_ts > "$HX_RUN/sub-refresh.lock/ts" 2>/dev/null || true; }
+
+hx_refresh_lock_release() { rm -rf "$HX_RUN/sub-refresh.lock" 2>/dev/null; }
+
+hx_sub_auto_interval() {
+    _iv=$(jq -r '.sub_auto.interval // 21600' "$HX_STATE" 2>/dev/null)
+    case "$_iv" in 3600|10800|21600|43200|86400) ;; *) _iv=21600 ;; esac
+    printf '%s' "$_iv"
+}
+
+hx_sub_auto_due() { # rc 0 if automatic subscription refresh is enabled and due
+    _en=$(jq -r '.sub_auto.enabled // false' "$HX_STATE" 2>/dev/null)
+    [ "$_en" = "true" ] || return 1
+    _cnt=$(jq -r '.subscriptions | length' "$HX_STATE" 2>/dev/null)
+    case "$_cnt" in ''|*[!0-9]*) _cnt=0 ;; esac
+    [ "$_cnt" -gt 0 ] || return 1
+    _req=$(jq -r '.sub_auto.run_requested // 0' "$HX_STATE" 2>/dev/null)
+    case "$_req" in ''|*[!0-9]*) _req=0 ;; esac
+    [ "$_req" -gt 0 ] && return 0
+    _last=$(jq -r '.sub_auto.last_run // 0' "$HX_STATE" 2>/dev/null)
+    case "$_last" in ''|*[!0-9]*) _last=0 ;; esac
+    [ "$_last" -gt 0 ] || return 0
+    _iv=$(hx_sub_auto_interval)
+    _now=$(now_ts)
+    [ $((_now - _last)) -ge "$_iv" ]
+}
+
+hx_sub_auto_json() { # normalized public sub_auto status object for /servers and settings API
+    _sa_run=false
+    _sa_kind=""
+    if [ -d "$HX_RUN/sub-refresh.lock" ]; then
+        _sa_lts=$(cat "$HX_RUN/sub-refresh.lock/ts" 2>/dev/null || echo 0)
+        case "$_sa_lts" in ''|*[!0-9]*) _sa_lts=0 ;; esac
+        _sa_now=$(now_ts)
+        if [ $((_sa_now - _sa_lts)) -le "$HX_REFRESH_STALE" ] 2>/dev/null; then
+            _sa_run=true
+            _sa_kind=$(cat "$HX_RUN/sub-refresh.lock/kind" 2>/dev/null | tr -cd 'a-z' | cut -c1-16)
+        fi
+    fi
+    jq -c --argjson running "$_sa_run" --arg running_kind "$_sa_kind" --argjson now "$(now_ts)" '
+        (.sub_auto // {}) as $a |
+        ($a.enabled // false) as $en |
+        ($a.interval // 21600) as $iv |
+        ($a.last_run // 0) as $lr |
+        ($a.run_requested // 0) as $req |
+        ([3600,10800,21600,43200,86400] | index($a.interval // 21600) != null) as $iv_ok |
+        {
+          enabled:$en,
+          interval:(if $iv_ok then $iv else 21600 end),
+          last_run:$lr,
+          last_status:($a.last_status // ""),
+          last_error:($a.last_error // ""),
+          last_trigger:($a.last_trigger // ""),
+          last_ok:($a.last_ok // 0),
+          last_fail:($a.last_fail // 0),
+          last_total:($a.last_total // 0),
+          run_requested:$req,
+          running:$running,
+          running_kind:$running_kind,
+          now:$now,
+          next_run:(if ($en and ((.subscriptions // []) | length) > 0) then
+                      (if $req > 0 then $now
+                       elif $lr > 0 then ($lr + (if $iv_ok then $iv else 21600 end))
+                       else $now end)
+                    else 0 end)
+        }' "$HX_STATE" 2>/dev/null \
+        || printf '%s' '{"enabled":false,"interval":21600,"last_run":0,"last_status":"","last_error":"","last_trigger":"","last_ok":0,"last_fail":0,"last_total":0,"run_requested":0,"running":false,"running_kind":"","now":0,"next_run":0}'
+}
+
+hx_subs_refresh() { # $1 optional subscription id ("" = all); caller holds refresh lock.
+    # 0 done (REFRESH_JSON set), 1 no targeting subscriptions, 2 state save failed, 3 state lock busy
+    _sr_want="${1:-}"
+    _sr_targets=$(jq -r --arg id "$_sr_want" '.subscriptions[] | select($id == "" or .id == $id) | [.id,.url] | @tsv' "$HX_STATE" 2>/dev/null)
+    if [ -z "$_sr_targets" ]; then
+        REFRESH_JSON=""
+        return 1
+    fi
+    rm -f "$HX_RUN"/refresh.$$.*
+    printf '%s\n' "$_sr_targets" | while IFS='	' read -r sid surl; do
+        [ -n "$sid" ] || continue
+        hx_refresh_lock_touch
+        if hx_fetch_sub "$surl"; then
+            hx_parse_links "$SUB_FILE" > "$HX_RUN/refresh.$$.$sid.jsonl"
+            hx_build_servers "$HX_RUN/refresh.$$.$sid.jsonl" > "$HX_RUN/refresh.$$.$sid.servers"
+            hx_summary_json "$SUB_FILE" "$(cat "$HX_RUN/refresh.$$.$sid.servers")" > "$HX_RUN/refresh.$$.$sid.sum"
+            if hx_fetch_auto_config "$surl"; then
+                if hx_build_auto_servers "$SUB_AUTO_FILE" > "$HX_RUN/refresh.$$.$sid.auto" 2>/dev/null \
+                    && jq -e 'type == "array"' "$HX_RUN/refresh.$$.$sid.auto" >/dev/null 2>&1; then
+                    echo ok > "$HX_RUN/refresh.$$.$sid.autook"
+                else
+                    rm -f "$HX_RUN/refresh.$$.$sid.auto"
+                fi
+            fi
+            echo ok > "$HX_RUN/refresh.$$.$sid.status"
+        else
+            echo "$SUB_ERR" > "$HX_RUN/refresh.$$.$sid.error"
+            echo err > "$HX_RUN/refresh.$$.$sid.status"
+        fi
+        hx_fetch_cleanup
+    done
+    if ! hx_lock; then
+        rm -f "$HX_RUN"/refresh.$$.*
+        REFRESH_JSON='{"ok":false,"error":"Панель занята, повторите"}'
+        return 3
+    fi
+    ts=$(now_ts); tmp="$HX_RUN/statework.$$"; cp "$HX_STATE" "$tmp"
+    for pf in "$HX_RUN"/refresh.$$.*.status; do
+        [ -f "$pf" ] || continue
+        base=$(basename "$pf"); base=${base#refresh.$$.}; sid=${base%.status}
+        st=$(cat "$pf")
+        if [ "$st" = "ok" ]; then
+            cnt=$(jq 'length' "$HX_RUN/refresh.$$.$sid.servers" 2>/dev/null || echo 0)
+            sum=$(cat "$HX_RUN/refresh.$$.$sid.sum" 2>/dev/null || echo '{}')
+            if [ "$cnt" -gt 0 ]; then
+                newreg=$(cat "$HX_RUN/refresh.$$.$sid.servers")
+                acnt=$(jq --arg sid "$sid" '[.subscriptions[] | select(.id == $sid) | .servers[] | select((.kind // "") == "auto")] | length' "$tmp" 2>/dev/null || echo 0)
+                if [ -f "$HX_RUN/refresh.$$.$sid.autook" ] && [ -f "$HX_RUN/refresh.$$.$sid.auto" ]; then
+                    has_auto=true
+                    newauto=$(cat "$HX_RUN/refresh.$$.$sid.auto")
+                    acnt=$(printf '%s' "$newauto" | jq 'length' 2>/dev/null || echo 0)
+                else
+                    has_auto=false
+                    newauto='[]'
+                fi
+                jq -c --arg sid "$sid" --argjson ts "$ts" --argjson new "$newreg" --argjson auto "$newauto" --argjson has_auto "$has_auto" --argjson sum "$sum" '
+                    .subscriptions |= map(if .id == $sid then
+                        .last_fetch = $ts | .last_status = "ok" | .last_error = "" |
+                        .total = $sum.total | .skipped = $sum.skipped |
+                        ((.servers | map({key: .id, value: .}) | from_entries)) as $old |
+                        ([.servers[] | select((.kind // "") == "auto")] | if $has_auto then $auto else . end) as $kept_auto |
+                        ([$new[] | .ping = ($old[.id].ping // null) | .ping_ts = ($old[.id].ping_ts // 0)]) as $regular_new |
+                        .servers = ($regular_new + ($kept_auto | map(. + {ping: null, ping_ts: 0})))
+                    else . end)' "$tmp" > "$tmp.2" && mv "$tmp.2" "$tmp"
+                printf '[]' | jq -c --arg sid "$sid" --argjson sum "$sum" --argjson cnt "$cnt" --argjson ac "$acnt" \
+                    '.[0] = {id:$sid, ok:true, servers:$cnt, auto_count:$ac, total:$sum.total, skipped:$sum.skipped}' > "$HX_RUN/refresh.$$.$sid.result"
+            else
+                jq -c --arg sid "$sid" --argjson ts "$ts" '
+                    .subscriptions |= map(if .id == $sid then .last_status = "empty" | .last_error = "Нет поддерживаемых серверов, оставлен кэш" | .last_fetch = $ts else . end)' "$tmp" > "$tmp.2" && mv "$tmp.2" "$tmp"
+                printf '[]' | jq -c --arg sid "$sid" '. + [{id:$sid, ok:false, error:"Нет поддерживаемых серверов, оставлен кэш"}]' > "$HX_RUN/refresh.$$.$sid.result"
+            fi
+        else
+            emsg=$(cat "$HX_RUN/refresh.$$.$sid.error" 2>/dev/null || echo "Ошибка загрузки")
+            jq -c --arg sid "$sid" --argjson ts "$ts" --arg e "$emsg" '
+                .subscriptions |= map(if .id == $sid then .last_status = "error" | .last_error = $e | .last_fetch = $ts else . end)' "$tmp" > "$tmp.2" && mv "$tmp.2" "$tmp"
+            printf '[]' | jq -c --arg sid "$sid" --arg e "$emsg" '. + [{id:$sid, ok:false, error:$e}]' > "$HX_RUN/refresh.$$.$sid.result"
+        fi
+    done
+    jq -c --argjson ts "$ts" '
+        . as $root |
+        (if (($root.active_server // "") != "" and ([$root.subscriptions[]? | .servers[]?.id] | index($root.active_server)) == null)
+         then .active_server = "" | .active_sub = ""
+         else . end) |
+        .updated = $ts' "$tmp" > "$tmp.2" && mv "$tmp.2" "$tmp"
+    if ! cat "$tmp" | hx_state_save; then
+        hx_unlock
+        rm -f "$HX_RUN"/refresh.$$.* "$tmp" "$tmp.2"
+        REFRESH_JSON='{"ok":false,"error":"Не удалось сохранить состояние"}'
+        return 2
+    fi
+    results=$(cat "$HX_RUN"/refresh.$$.*.result 2>/dev/null | jq -s -c 'add // []')
+    [ -n "$results" ] || results="[]"
+    rm -f "$HX_RUN"/refresh.$$.* "$tmp" "$tmp.2"
+    hx_unlock
+    REFRESH_JSON=$(jq -cn --argjson r "$results" --argjson ts "$(now_ts)" '{ok:true, results:$r, ts:$ts}')
+    return 0
+}
+
+# ---------------------------------------------------------------- ping
+
+hx_ping_host() { # $1 host $2 port -> integer ms or empty
+    h="$1"
+    case "$h" in *:*) h="[$h]" ;; esac
+    out=$(curl -s -o /dev/null --connect-timeout 2 --max-time 3 -w '%{time_connect}' "http://$h:$2/" 2>/dev/null)
+    case "$out" in
+        ''|0|0.000000) return 0 ;;
+    esac
+    awk -v v="$out" 'BEGIN { printf "%.0f", v * 1000 }'
+}
+
+# ---------------------------------------------------------------- xkeen control
+
+hx_strip_ansi() { tr -d '\033' | sed 's/\[[0-9;]*m//g'; }
+
+hx_wait_xray() { # $1 = desired state up|down; default timeout 15s
+    want="$1"
+    i=0
+    while [ "$i" -lt 30 ]; do
+        if [ "$want" = "up" ]; then
+            if hx_xray_running && hx_port_listening 1181; then return 0; fi
+        else
+            if ! hx_xray_running && ! hx_port_listening 1181; then return 0; fi
+        fi
+        sleep 0.5 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+hx_xkeen_action() { # $1 start|stop|restart; sets XKEEN_OUT; returns 0 on verified state
+    action="$1"
+    case "$action" in start|stop|restart) ;; *) XKEEN_OUT="invalid action"; return 1 ;; esac
+    # NOTE: never capture S99xkeen through a pipe: it starts xray in the background,
+    # xray inherits the pipe and command substitution would block until xray exits.
+    hxout="$HX_RUN/xkeen.out.$$"
+    "$HX_XKEEN_INIT" "$action" > "$hxout" 2>&1 < /dev/null
+    rc=$?
+    XKEEN_OUT=$(hx_strip_ansi < "$hxout" 2>/dev/null | tail -n 25 | cut -c1-300)
+    rm -f "$hxout"
+    hx_log "xkeen $action rc=$rc"
+    case "$action" in
+        stop)
+            hx_wait_xray down || { XKEEN_OUT="Xray всё ещё запущен после остановки"; return 1; }
+            ;;
+        start|restart)
+            hx_wait_xray up || { XKEEN_OUT="Xray не запустился или порт 1181 не слушается"; return 1; }
+            ;;
+    esac
+    [ "$rc" -eq 0 ] || return 1
+    return 0
+}
+
+# ---------------------------------------------------------------- apply server
+
+hx_apply_server() { # $1 = server id; assumes state lock held. sets APPLY_OUT
+    id="$1"
+    srv=$(jq -c --arg id "$id" '[.subscriptions[].servers[] | select(.id == $id)][0] // empty' "$HX_STATE")
+    if [ -z "$srv" ]; then APPLY_OUT="Сервер не найден"; return 1; fi
+
+    tmpcfg="$HX_RUN/outbounds.$$.json"
+    tmpextra="$HX_RUN/autoextra.$$.json"
+    rm -f "$tmpcfg" "$tmpextra"
+    mode="vless"
+    built=""
+    outbound=""
+    pinned=""
+
+    if hx_is_auto "$srv"; then
+        mode="auto"
+        built=$(hx_build_auto_config "$srv" 2>/dev/null) || {
+            rm -f "$tmpcfg" "$tmpextra"; APPLY_OUT="Не удалось собрать авто-конфиг"; return 1
+        }
+        if ! printf '%s' "$built" | hx_auto_valid; then
+            rm -f "$tmpcfg" "$tmpextra"; APPLY_OUT="Некорректный авто-конфиг"; return 1
+        fi
+        printf '%s' "$built" | hx_auto_outbounds_file > "$tmpcfg" || {
+            rm -f "$tmpcfg" "$tmpextra"; APPLY_OUT="Не удалось собрать авто-конфиг"; return 1
+        }
+        printf '%s' "$built" | hx_auto_extra_file > "$tmpextra" || {
+            rm -f "$tmpcfg" "$tmpextra"; APPLY_OUT="Не удалось собрать авто-конфиг"; return 1
+        }
+        if ! jq -e '.outbounds | type == "array" and length > 0' "$tmpcfg" >/dev/null 2>&1 \
+            || ! jq -e 'type == "object"' "$tmpextra" >/dev/null 2>&1; then
+            rm -f "$tmpcfg" "$tmpextra"; APPLY_OUT="Некорректный авто-конфиг"; return 1
+        fi
+    else
+        outbound=$(hx_build_outbound "$srv") || {
+            rm -f "$tmpcfg" "$tmpextra"; APPLY_OUT="Не удалось собрать outbound"; return 1
+        }
+        live_outbound="$outbound"
+        apply_host=$(printf '%s' "$srv" | jq -r '.host // ""' 2>/dev/null)
+        apply_iface=$(hx_uplink_iface)
+        if [ -n "$apply_host" ] && apply_addr=$(hx_resolve_host "$apply_host" "$apply_iface" 2>/dev/null) && [ -n "$apply_addr" ]; then
+            pinned="$apply_addr"
+            live_outbound=$(hx_build_outbound "$srv" "$apply_addr" 2>/dev/null) || live_outbound="$outbound"
+        fi
+        printf '%s' "$live_outbound" | hx_outbounds_file > "$tmpcfg"
+        if ! jq -e '.outbounds | length == 3' "$tmpcfg" >/dev/null 2>&1; then
+            rm -f "$tmpcfg" "$tmpextra"; APPLY_OUT="Некорректный outbound JSON"; return 1
+        fi
+    fi
+
+    test_rc=1
+    if [ "$mode" = "auto" ]; then
+        hx_test_outbounds "$tmpcfg" "$tmpextra" && test_rc=0
+    else
+        hx_test_outbounds "$tmpcfg" && test_rc=0
+    fi
+    if [ "$test_rc" != "0" ]; then
+        rm -f "$tmpcfg" "$tmpextra"
+        APPLY_OUT="Проверка Xray не пройдена: $HX_TEST_OUT"
+        hx_log "apply test failed server=$id mode=$mode"
+        return 1
+    fi
+
+    ts=$(date '+%Y%m%d-%H%M%S')
+    backup="$HX_BACKUPS/04_outbounds.$ts.json"
+    backup_extra="$HX_BACKUPS/07_hx_auto.$ts.json"
+    cp -p "$HX_OUTBOUNDS" "$backup" 2>/dev/null || true
+    had_extra=0
+    if [ -f "$HX_AUTO_CFG" ]; then
+        had_extra=1
+        cp -p "$HX_AUTO_CFG" "$backup_extra" 2>/dev/null || true
+    fi
+    # keep the 12 newest backups for both files
+    ls -1t "$HX_BACKUPS"/04_outbounds.*.json 2>/dev/null | tail -n +13 | while IFS= read -r old; do rm -f "$old"; done
+    ls -1t "$HX_BACKUPS"/07_hx_auto.*.json 2>/dev/null | tail -n +13 | while IFS= read -r old; do rm -f "$old"; done
+
+    was_running=0
+    hx_xray_running && was_running=1
+
+    newf="$HX_XRAY_CFG/.04_outbounds.new.$$"
+    newextra="$HX_XRAY_CFG/.07_hx_auto.new.$$"
+    rm -f "$newf" "$newextra"
+    if ! cp "$tmpcfg" "$newf" || ! chmod 644 "$newf"; then
+        rm -f "$tmpcfg" "$tmpextra" "$newf" "$newextra"
+        APPLY_OUT="Не удалось записать outbounds"; return 1
+    fi
+    if [ "$mode" = "auto" ]; then
+        if ! cp "$tmpextra" "$newextra" || ! chmod 644 "$newextra"; then
+            rm -f "$tmpcfg" "$tmpextra" "$newf" "$newextra"
+            APPLY_OUT="Не удалось записать авто-конфиг"; return 1
+        fi
+    fi
+    rm -f "$tmpcfg" "$tmpextra"
+
+    mv "$newf" "$HX_OUTBOUNDS"
+    if [ "$mode" = "auto" ]; then
+        mv "$newextra" "$HX_AUTO_CFG"
+    else
+        rm -f "$HX_AUTO_CFG"
+    fi
+
+    if [ "$was_running" = "1" ]; then
+        if ! hx_xkeen_action restart; then
+            hx_log "apply restart failed server=$id mode=$mode, rolling back"
+            if [ -f "$backup" ]; then
+                cp -p "$backup" "$HX_XRAY_CFG/.04_rollback.$$" && chmod 644 "$HX_XRAY_CFG/.04_rollback.$$" \
+                    && mv "$HX_XRAY_CFG/.04_rollback.$$" "$HX_OUTBOUNDS"
+            fi
+            if [ "$had_extra" = "1" ]; then
+                if [ -f "$backup_extra" ]; then
+                    cp -p "$backup_extra" "$HX_XRAY_CFG/.07_rollback.$$" && chmod 644 "$HX_XRAY_CFG/.07_rollback.$$" \
+                        && mv "$HX_XRAY_CFG/.07_rollback.$$" "$HX_AUTO_CFG"
+                fi
+            else
+                rm -f "$HX_AUTO_CFG"
+            fi
+            oldout="$XKEEN_OUT"
+            hx_xkeen_action restart >/dev/null 2>&1
+            APPLY_OUT="XKeen не поднялся с новым сервером, возвращён прежний конфиг. $oldout"
+            return 1
+        fi
+    fi
+
+    subid=$(jq -r --arg id "$id" '[.subscriptions[] | select(.servers[]?.id == $id)][0].id // ""' "$HX_STATE")
+    if [ "$mode" = "auto" ]; then
+        fp=$(printf '%s' "$built" | sha256sum | cut -d' ' -f1)
+    else
+        fp=$(printf '%s' "$outbound" | sha256sum | cut -d' ' -f1)
+    fi
+    jq --arg id "$id" --arg sub "$subid" --argjson ts "$(now_ts)" --arg fp "$fp" --arg mode "$mode" --argjson srv "$srv" \
+        '.active_server = $id | .active_sub = $sub | .updated = $ts |
+         .applied = {server_id:$id, fingerprint:$fp, ts:$ts, name:$srv.name, host:$srv.host, port:$srv.port, kind:$mode, mode:$mode}' \
+        "$HX_STATE" | hx_state_save
+    hx_log "applied server=$id mode=$mode running=$was_running${pinned:+ pinned=$pinned}"
+    APPLY_OUT=""
+    return 0
+}
+
+# ---------------------------------------------------------------- pinned IP autosync
+
+hx_sync_active_ip() { # assumes state lock held; reapplies active vless server if DNS A changed
+    _sa_active=$(jq -r '.active_server // ""' "$HX_STATE" 2>/dev/null)
+    [ -n "$_sa_active" ] || return 0
+    _sa_srv=$(jq -c --arg id "$_sa_active" '[.subscriptions[].servers[] | select(.id == $id)][0] // empty' "$HX_STATE" 2>/dev/null)
+    [ -n "$_sa_srv" ] || return 0
+    hx_is_auto "$_sa_srv" && return 0
+    # Do not silently apply pending subscription/descriptor changes from here.
+    [ "$(hx_active_stale)" = "false" ] || return 0
+    _sa_host=$(printf '%s' "$_sa_srv" | jq -r '.host // ""' 2>/dev/null)
+    [ -n "$_sa_host" ] || return 0
+    hx_is_ipv4 "$_sa_host" && return 0
+    _sa_iface=$(hx_uplink_iface)
+    _sa_cur=$(jq -r '.outbounds[0].settings.vnext[0].address // ""' "$HX_OUTBOUNDS" 2>/dev/null)
+    if ! _sa_new=$(hx_resolve_host "$_sa_host" "$_sa_iface" 2>/dev/null) || ! hx_is_ipv4 "$_sa_new"; then
+        printf '%s failed\n' "$(now_ts)" > "$HX_RUN/ip-sync.last" 2>/dev/null
+        hx_log "ip-sync resolve failed server=$_sa_active"
+        return 1
+    fi
+    if [ "$_sa_new" = "$_sa_cur" ]; then
+        printf '%s ok %s\n' "$(now_ts)" "$_sa_new" > "$HX_RUN/ip-sync.last" 2>/dev/null
+        return 0
+    fi
+    _sa_fail="$HX_RUN/ip-sync.fail"
+    if [ -f "$_sa_fail" ]; then
+        read -r _sa_fts _sa_fip < "$_sa_fail" 2>/dev/null || { _sa_fts=0; _sa_fip=""; }
+        case "$_sa_fts" in ''|*[!0-9]*) _sa_fts=0 ;; esac
+        _sa_now=$(now_ts)
+        if [ "$_sa_fip" = "$_sa_new" ] && [ $((_sa_now - _sa_fts)) -lt 1800 ]; then
+            printf '%s failed %s\n' "$_sa_now" "$_sa_new" > "$HX_RUN/ip-sync.last" 2>/dev/null
+            return 0
+        fi
+    fi
+    hx_log "ip-sync changed server=$_sa_active old=${_sa_cur:-empty} new=$_sa_new; reapplying"
+    if hx_apply_server "$_sa_active"; then
+        rm -f "$_sa_fail" 2>/dev/null
+        printf '%s ok %s\n' "$(now_ts)" "$_sa_new" > "$HX_RUN/ip-sync.last" 2>/dev/null
+        return 0
+    fi
+    printf '%s %s\n' "$(now_ts)" "$_sa_new" > "$_sa_fail" 2>/dev/null
+    printf '%s failed %s\n' "$(now_ts)" "$_sa_new" > "$HX_RUN/ip-sync.last" 2>/dev/null
+    _sa_err=$(printf '%s' "${APPLY_OUT:-apply failed}" | tr '\r\n' '  ' | sed -E 's/[A-Za-z0-9_+\/=-]{24,}/<redacted>/g' | cut -c1-180)
+    hx_log "ip-sync reapply failed server=$_sa_active err=$_sa_err"
+    return 1
+}
+
+# ---------------------------------------------------------------- connectivity probe
+
+hx_probe_server() { # $1 = server id; sets PROBE_JSON
+    id="$1"
+    srv=$(jq -c --arg id "$id" '[.subscriptions[].servers[] | select(.id == $id)][0] // empty' "$HX_STATE")
+    if [ -z "$srv" ]; then PROBE_JSON='{"ok":false,"error":"Сервер не найден"}'; return 1; fi
+
+    is_auto=0
+    outbound=""
+    built=""
+    probe_pin=""
+    probe_resolve_fail=0
+    if hx_is_auto "$srv"; then
+        is_auto=1
+        built=$(hx_build_auto_config "$srv" 2>/dev/null) || { PROBE_JSON='{"ok":false,"error":"Не удалось собрать авто-конфиг"}'; return 1; }
+        if ! printf '%s' "$built" | hx_auto_valid; then
+            PROBE_JSON='{"ok":false,"error":"Некорректный авто-конфиг"}'; return 1
+        fi
+    else
+        probe_host=$(printf '%s' "$srv" | jq -r '.host // ""' 2>/dev/null)
+        probe_iface=$(hx_uplink_iface)
+        if [ -n "$probe_host" ] && probe_addr=$(hx_resolve_host "$probe_host" "$probe_iface" 2>/dev/null) && [ -n "$probe_addr" ]; then
+            probe_pin="$probe_addr"
+            outbound=$(hx_build_outbound "$srv" "$probe_addr") || { PROBE_JSON='{"ok":false,"error":"Не удалось собрать outbound"}'; return 1; }
+        else
+            probe_resolve_fail=1
+            outbound=$(hx_build_outbound "$srv") || { PROBE_JSON='{"ok":false,"error":"Не удалось собрать outbound"}'; return 1; }
+        fi
+    fi
+    td=$(mktemp -d /tmp/hxprobe.XXXXXX) || { PROBE_JSON='{"ok":false,"error":"Нет места в /tmp"}'; return 1; }
+
+    # pick a free localhost SOCKS port
+    port=""
+    for p in 10808 10818 10828 10838 10848 10858; do
+        if ! netstat -tuln 2>/dev/null | grep -q ":$p "; then port="$p"; break; fi
+    done
+    [ -n "$port" ] || { rm -rf "$td"; PROBE_JSON='{"ok":false,"error":"Нет свободного локального порта"}'; return 1; }
+
+    if [ "$is_auto" = "1" ]; then
+        printf '%s' "$built" > "$td/auto.json" || {
+            rm -rf "$td"; PROBE_JSON='{"ok":false,"error":"Ошибка генерации конфига"}'; return 1
+        }
+        if ! jq --argjson port "$port" '
+            {
+                log: {loglevel: "warning"},
+                dns: {servers: ["1.1.1.1", "8.8.8.8"]},
+                inbounds: [{
+                    listen: "127.0.0.1", port: $port, protocol: "socks",
+                    settings: {auth: "noauth", udp: false}, tag: "socks-in"
+                }],
+                outbounds: .outbounds,
+                routing: .routing
+            }
+            + (if .burstObservatory != null then {burstObservatory: .burstObservatory} else {} end)
+            + (if .observatory != null then {observatory: .observatory} else {} end)
+        ' "$td/auto.json" > "$td/config.json"; then
+            rm -rf "$td"; PROBE_JSON='{"ok":false,"error":"Ошибка генерации авто-конфига"}'; return 1
+        fi
+        rm -f "$td/auto.json"
+    else
+        jq -n --argjson out "$outbound" --argjson port "$port" '{
+            log: {loglevel: "warning"},
+            dns: {servers: ["1.1.1.1", "8.8.8.8"]},
+            inbounds: [{
+                listen: "127.0.0.1", port: $port, protocol: "socks",
+                settings: {auth: "noauth", udp: false}, tag: "socks-in"
+            }],
+            outbounds: [$out, {tag: "direct", protocol: "freedom"}, {tag: "block", protocol: "blackhole"}],
+            routing: {
+                domainStrategy: "AsIs",
+                rules: [
+                    {type: "field", ip: ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"], outboundTag: "direct"},
+                    {type: "field", network: "tcp,udp", outboundTag: "proxy"}
+                ]
+            }
+        }' > "$td/config.json" || { rm -rf "$td"; PROBE_JSON='{"ok":false,"error":"Ошибка генерации конфига"}'; return 1; }
+    fi
+
+    if ! "$HX_XRAY_BIN" run -test -confdir "$td" > "$td/test.log" 2>&1; then
+        msg=$(tail -n 4 "$td/test.log" | hx_strip_ansi | tr '\n' ' ' | cut -c1-300)
+        rm -rf "$td"
+        PROBE_JSON=$(jq -n --arg e "Тест конфига: $msg" '{ok:false, error:$e}')
+        _dmsg=$(printf '%s' "$msg" | sed -E 's/[A-Za-z0-9_+\/=-]{24,}/<redacted>/g' | cut -c1-180)
+        hx_log "probe failed server=$id detail=test-failed ${_dmsg}"
+        return 1
+    fi
+
+    "$HX_XRAY_BIN" run -confdir "$td" > "$td/run.log" 2>&1 &
+    xpid=$!
+    ready=0
+    i=0
+    while [ "$i" -lt 20 ]; do
+        if netstat -tuln 2>/dev/null | grep -q "127.0.0.1:$port "; then ready=1; break; fi
+        kill -0 "$xpid" 2>/dev/null || break
+        sleep 0.2 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+
+    ok=0; ip=""; loc=""; via=""; err=""
+    if [ "$ready" = "1" ]; then
+        if [ "$is_auto" = "1" ]; then
+            # Auto routing sends some hosts (e.g. ipify) direct, so probe a
+            # non-direct target through the balancer.
+            tr=$(curl -sS --socks5-hostname "127.0.0.1:$port" --connect-timeout 8 --max-time 25 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)
+            ip=$(printf '%s\n' "$tr" | sed -n 's/^ip=//p' | head -n 1 | tr -d '\r\n ')
+            loc=$(printf '%s\n' "$tr" | sed -n 's/^loc=//p' | head -n 1 | tr -cd 'A-Z')
+            case "$ip" in
+                *[!0-9a-fA-F.:]*|'') ip="" ;;
+            esac
+            if [ -n "$ip" ]; then
+                ok=1; via="cloudflare.com/cdn-cgi/trace"
+            else
+                ip=$(curl -sS --socks5-hostname "127.0.0.1:$port" --connect-timeout 8 --max-time 20 https://ifconfig.co/ip 2>/dev/null | tr -d '\r\n ')
+                case "$ip" in
+                    *[!0-9a-fA-F.:]*|'') ip="" ;;
+                esac
+                if [ -n "$ip" ]; then ok=1; via="ifconfig.co/ip"; loc=""; fi
+            fi
+        else
+            ip=$(curl -sS --socks5-hostname "127.0.0.1:$port" --connect-timeout 6 --max-time 15 https://api.ipify.org 2>"$td/curl.err" | tr -d '\r\n ')
+            case "$ip" in
+                *[!0-9a-fA-F.:]*|'') ip="" ;;
+            esac
+            if [ -n "$ip" ]; then
+                ok=1; via="api.ipify.org"
+                loc=$(curl -sS --socks5-hostname "127.0.0.1:$port" --connect-timeout 5 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null | sed -n 's/^loc=//p' | head -n 1 | tr -cd 'A-Z')
+            else
+                tr=$(curl -sS --socks5-hostname "127.0.0.1:$port" --connect-timeout 6 --max-time 15 https://www.cloudflare.com/cdn-cgi/trace 2>"$td/curl2.err")
+                ip=$(printf '%s\n' "$tr" | sed -n 's/^ip=//p' | head -n 1 | tr -d '\r\n ')
+                case "$ip" in
+                    *[!0-9a-fA-F.:]*|'') ip="" ;;
+                esac
+                loc=$(printf '%s\n' "$tr" | sed -n 's/^loc=//p' | head -n 1 | tr -cd 'A-Z')
+                if [ -n "$ip" ]; then ok=1; via="cloudflare.com/cdn-cgi/trace"; fi
+            fi
+        fi
+    else
+        err="Временный Xray не запустился"
+    fi
+
+    kill "$xpid" 2>/dev/null
+    sleep 0.2 2>/dev/null
+    kill -9 "$xpid" 2>/dev/null
+    wait "$xpid" 2>/dev/null
+
+    detail=""
+    if [ "$ok" = "0" ]; then
+        if [ -z "$err" ]; then
+            err="Нет ответа через SOCKS-туннель"
+            lmsg=$(grep -iE 'error|fail|timeout|refused|unreachable|no such host|lookup|dial' "$td/run.log" 2>/dev/null | tail -n 2 | hx_strip_ansi | tr '\n' ' ' | cut -c1-200)
+            cerr=$(cat "$td/curl.err" "$td/curl2.err" 2>/dev/null | grep -iE 'curl:|error|fail|timeout|refused|unreachable|resolve' | tail -n 1 | hx_strip_ansi | tr '\n' ' ' | cut -c1-180)
+            detail="$lmsg"
+            [ -n "$cerr" ] && detail="${detail:+$detail; }$cerr"
+            _dshow=$(printf '%s' "$detail" | sed -E 's/[A-Za-z0-9_+\/=-]{24,}/<redacted>/g' | cut -c1-260)
+            [ -n "$_dshow" ] && err="$err ($_dshow)"
+        else
+            detail=$(tail -n 1 "$td/run.log" 2>/dev/null | hx_strip_ansi | tr '\n' ' ' | cut -c1-180)
+        fi
+    fi
+    rm -rf "$td"
+
+    if [ "$ok" = "1" ]; then
+        PROBE_JSON=$(jq -n --arg ip "$ip" --arg loc "$loc" --arg via "$via" --argjson ts "$(now_ts)" \
+            '{ok:true, ip:$ip, loc:$loc, via:$via, ts:$ts}')
+        hx_log "probe ok server=$id ip=$ip"
+        return 0
+    else
+        PROBE_JSON=$(jq -n --arg e "$err" --argjson ts "$(now_ts)" '{ok:false, error:$e, ts:$ts}')
+        _diag=""
+        [ "$probe_resolve_fail" = "1" ] && _diag="resolve-failed"
+        [ -n "$probe_pin" ] && _diag="${_diag:+$_diag }addr=$probe_pin"
+        _derr=$(printf '%s' "${detail:-$err}" | hx_strip_ansi | tr '\r\n' '  ' | sed -E 's/[A-Za-z0-9_+\/=-]{24,}/<redacted>/g' | cut -c1-220)
+        [ -n "$_derr" ] && _diag="${_diag:+$_diag }detail=$_derr"
+        hx_log "probe failed server=$id${_diag:+ $_diag}"
+        return 1
+    fi
+}
+
+# ---------------------------------------------------------------- tunnel speedtest
+
+hx_speed_dl_once() { # $1 port $2 bytes $3 errfile [$4 max_time=25] -> echoes "bytes_per_sec bytes"
+    _sd_port="$1"; _sd_req="$2"; _sd_err="$3"; _sd_to="${4:-25}"
+    _sd_out=$(curl -sS --fail --socks5-hostname "127.0.0.1:$_sd_port" \
+        --connect-timeout 8 --max-time "$_sd_to" -o /dev/null \
+        -w '%{http_code} %{size_download} %{speed_download}' \
+        "https://speed.cloudflare.com/__down?bytes=$_sd_req" 2>"$_sd_err") || return 1
+    _sd_http=$(printf '%s' "$_sd_out" | awk '{print $1}')
+    _sd_got=$(printf '%s' "$_sd_out" | awk '{print $2}')
+    _sd_spd=$(printf '%s' "$_sd_out" | awk '{print $3}')
+    [ "$_sd_http" = "200" ] || return 1
+    _sd_ok=$(awk -v g="$_sd_got" -v r="$_sd_req" -v s="$_sd_spd" 'BEGIN { if (g+0 >= r*0.9 && s+0 > 0) print 1; else print 0 }')
+    [ "$_sd_ok" = "1" ] || return 1
+    awk -v s="$_sd_spd" -v g="$_sd_got" 'BEGIN { printf "%.0f %.0f", s+0, g+0 }'
+}
+
+hx_speed_ul_once() { # $1 port $2 file $3 errfile -> echoes "bytes_per_sec bytes"
+    _su_port="$1"; _su_file="$2"; _su_err="$3"
+    _su_req=$(wc -c < "$_su_file" 2>/dev/null | awk '{print $1}')
+    case "$_su_req" in ''|*[!0-9]*) return 1 ;; esac
+    _su_out=$(curl -sS --fail --socks5-hostname "127.0.0.1:$_su_port" \
+        --connect-timeout 8 --max-time 25 -X POST \
+        -H 'Expect:' -H 'Content-Type: application/octet-stream' \
+        --data-binary @"$_su_file" -o /dev/null \
+        -w '%{http_code} %{size_upload} %{speed_upload}' \
+        "https://speed.cloudflare.com/__up" 2>"$_su_err") || return 1
+    _su_http=$(printf '%s' "$_su_out" | awk '{print $1}')
+    _su_got=$(printf '%s' "$_su_out" | awk '{print $2}')
+    _su_spd=$(printf '%s' "$_su_out" | awk '{print $3}')
+    [ "$_su_http" = "200" ] || return 1
+    _su_ok=$(awk -v g="$_su_got" -v r="$_su_req" -v s="$_su_spd" 'BEGIN { if (g+0 >= r*0.9 && s+0 > 0) print 1; else print 0 }')
+    [ "$_su_ok" = "1" ] || return 1
+    awk -v s="$_su_spd" -v g="$_su_got" 'BEGIN { printf "%.0f %.0f", s+0, g+0 }'
+}
+
+hx_speed_err_detail() { # $1 errfile -> sanitized short line
+    tail -n 1 "$1" 2>/dev/null | hx_strip_ansi | tr '\r\n' '  ' | sed -E 's/[A-Za-z0-9_+\/=-]{24,}/<redacted>/g' | cut -c1-160
+}
+
+hx_speed_cleanup() { # $1 temp dir [$2 pid]
+    if [ -n "${2:-}" ]; then
+        kill "$2" 2>/dev/null
+        sleep 0.2 2>/dev/null
+        kill -9 "$2" 2>/dev/null
+        wait "$2" 2>/dev/null
+    fi
+    [ -n "${1:-}" ] && rm -rf "$1"
+}
+
+hx_speed_lock_acquire() { # nonblocking-ish speedtest lock (stale 180s)
+    _sl="$HX_RUN/speedtest.lock"
+    if mkdir "$_sl" 2>/dev/null; then
+        now_ts > "$_sl/ts" 2>/dev/null
+        return 0
+    fi
+    _sts=$(cat "$_sl/ts" 2>/dev/null || echo 0)
+    case "$_sts" in ''|*[!0-9]*) _sts=0 ;; esac
+    _snow=$(now_ts)
+    if [ $((_snow - _sts)) -gt 180 ] 2>/dev/null; then
+        rm -rf "$_sl" 2>/dev/null
+        if mkdir "$_sl" 2>/dev/null; then
+            now_ts > "$_sl/ts" 2>/dev/null
+            return 0
+        fi
+    fi
+    return 1
+}
+
+hx_speed_lock_release() {
+    rm -rf "$HX_RUN/speedtest.lock" 2>/dev/null
+}
+
+hx_speedtest_server() { # $1 = server id [$2 = manual|auto]; sets SPEED_JSON
+    id="$1"
+    st_mode="${2:-manual}"
+    srv=$(jq -c --arg id "$id" '[.subscriptions[].servers[] | select(.id == $id)][0] // empty' "$HX_STATE")
+    if [ -z "$srv" ]; then SPEED_JSON='{"ok":false,"error":"Сервер не найден"}'; return 1; fi
+
+    is_auto=0
+    built=""
+    outbound=""
+    if hx_is_auto "$srv"; then
+        is_auto=1
+        built=$(hx_build_auto_config "$srv" 2>/dev/null) || { SPEED_JSON='{"ok":false,"error":"Не удалось собрать авто-конфиг"}'; return 1; }
+        if ! printf '%s' "$built" | hx_auto_valid; then
+            SPEED_JSON='{"ok":false,"error":"Некорректный авто-конфиг"}'; return 1
+        fi
+    else
+        st_host=$(printf '%s' "$srv" | jq -r '.host // ""' 2>/dev/null)
+        st_iface=$(hx_uplink_iface)
+        if [ -n "$st_host" ] && st_addr=$(hx_resolve_host "$st_host" "$st_iface" 2>/dev/null) && [ -n "$st_addr" ]; then
+            outbound=$(hx_build_outbound "$srv" "$st_addr") || { SPEED_JSON='{"ok":false,"error":"Не удалось собрать outbound"}'; return 1; }
+        else
+            outbound=$(hx_build_outbound "$srv") || { SPEED_JSON='{"ok":false,"error":"Не удалось собрать outbound"}'; return 1; }
+        fi
+    fi
+
+    td=$(mktemp -d /tmp/hxspeed.XXXXXX) || { SPEED_JSON='{"ok":false,"error":"Нет места в /tmp"}'; return 1; }
+    port=""
+    for p in 10968 10978 10988 10998 11008 11018; do
+        if ! netstat -tuln 2>/dev/null | grep -q ":$p "; then port="$p"; break; fi
+    done
+    if [ -z "$port" ]; then
+        rm -rf "$td"; SPEED_JSON='{"ok":false,"error":"Нет свободного локального порта"}'; return 1
+    fi
+
+    if [ "$is_auto" = "1" ]; then
+        printf '%s' "$built" > "$td/auto.json" || {
+            rm -rf "$td"; SPEED_JSON='{"ok":false,"error":"Ошибка генерации конфига"}'; return 1
+        }
+        if ! jq --argjson port "$port" '
+            {
+                log: {loglevel: "warning"},
+                dns: {servers: ["1.1.1.1", "8.8.8.8"]},
+                inbounds: [{
+                    listen: "127.0.0.1", port: $port, protocol: "socks",
+                    settings: {auth: "noauth", udp: false}, tag: "socks-in"
+                }],
+                outbounds: .outbounds,
+                routing: .routing
+            }
+            + (if .burstObservatory != null then {burstObservatory: .burstObservatory} else {} end)
+            + (if .observatory != null then {observatory: .observatory} else {} end)
+        ' "$td/auto.json" > "$td/config.json"; then
+            rm -rf "$td"; SPEED_JSON='{"ok":false,"error":"Ошибка генерации авто-конфига"}'; return 1
+        fi
+        _bal=$(jq -r '(.routing.balancers // [])[0].tag // ""' "$td/config.json" 2>/dev/null)
+        if [ -n "$_bal" ]; then
+            if jq --arg bal "$_bal" '
+                .routing = ((.routing // {}) + {
+                    rules: ([{type: "field", domain: ["speed.cloudflare.com"], balancerTag: $bal}] +
+                        ((.routing.rules // []) | if type == "array" then . else [] end))
+                })
+            ' "$td/config.json" > "$td/config2.json"; then
+                mv "$td/config2.json" "$td/config.json"
+            else
+                rm -f "$td/config2.json" "$td/auto.json"
+                rm -rf "$td"; SPEED_JSON='{"ok":false,"error":"Ошибка генерации авто-конфига"}'; return 1
+            fi
+        fi
+        rm -f "$td/auto.json"
+    else
+        jq -n --argjson out "$outbound" --argjson port "$port" '{
+            log: {loglevel: "warning"},
+            dns: {servers: ["1.1.1.1", "8.8.8.8"]},
+            inbounds: [{
+                listen: "127.0.0.1", port: $port, protocol: "socks",
+                settings: {auth: "noauth", udp: false}, tag: "socks-in"
+            }],
+            outbounds: [$out, {tag: "direct", protocol: "freedom"}, {tag: "block", protocol: "blackhole"}],
+            routing: {
+                domainStrategy: "AsIs",
+                rules: [
+                    {type: "field", ip: ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10"], outboundTag: "direct"},
+                    {type: "field", network: "tcp,udp", outboundTag: "proxy"}
+                ]
+            }
+        }' > "$td/config.json" || { rm -rf "$td"; SPEED_JSON='{"ok":false,"error":"Ошибка генерации конфига"}'; return 1; }
+    fi
+
+    if ! "$HX_XRAY_BIN" run -test -confdir "$td" > "$td/test.log" 2>&1; then
+        _msg=$(tail -n 4 "$td/test.log" | hx_strip_ansi | tr '\n' ' ' | sed -E 's/[A-Za-z0-9_+\/=-]{24,}/<redacted>/g' | cut -c1-240)
+        rm -rf "$td"
+        SPEED_JSON=$(jq -n --arg e "Тест конфига: $_msg" '{ok:false, error:$e}')
+        hx_log "speedtest failed server=$id detail=test-failed"
+        return 1
+    fi
+
+    "$HX_XRAY_BIN" run -confdir "$td" > "$td/run.log" 2>&1 &
+    xpid=$!
+    ready=0
+    i=0
+    while [ "$i" -lt 20 ]; do
+        if netstat -tuln 2>/dev/null | grep -q "127.0.0.1:$port "; then ready=1; break; fi
+        kill -0 "$xpid" 2>/dev/null || break
+        sleep 0.2 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    if [ "$ready" != "1" ]; then
+        hx_speed_cleanup "$td" "$xpid"
+        SPEED_JSON='{"ok":false,"error":"Временный Xray не запустился"}'
+        hx_log "speedtest failed server=$id detail=temp-xray-failed"
+        return 1
+    fi
+
+    if [ "$st_mode" = "auto" ]; then _dl_req=2000000; _dl_to=40; else _dl_req=1500000; _dl_to=25; fi
+    if ! _dl1=$(hx_speed_dl_once "$port" "$_dl_req" "$td/dl1.err" "$_dl_to"); then
+        _detail=$(hx_speed_err_detail "$td/dl1.err")
+        hx_speed_cleanup "$td" "$xpid"
+        SPEED_JSON=$(jq -n --arg e "Не удалось скачать тестовый файл через туннель${_detail:+: $_detail}" '{ok:false,error:$e}')
+        hx_log "speedtest failed server=$id detail=download-failed"
+        return 1
+    fi
+    set -- $_dl1; _down_bps=$1; _down_bytes=$2
+    if [ "$st_mode" != "auto" ] && awk -v s="$_down_bps" 'BEGIN { exit !(s >= 1000000) }'; then
+        if _dl2=$(hx_speed_dl_once "$port" 8000000 "$td/dl2.err"); then
+            set -- $_dl2; _down_bps=$1; _down_bytes=$2
+        fi
+    fi
+
+    if [ "$st_mode" = "auto" ]; then _ul_count=512; else _ul_count=1024; fi
+    if ! dd if=/dev/zero of="$td/up1.bin" bs=1024 count="$_ul_count" 2>/dev/null || [ ! -s "$td/up1.bin" ]; then
+        hx_speed_cleanup "$td" "$xpid"
+        SPEED_JSON='{"ok":false,"error":"Не удалось подготовить тестовый файл"}'
+        hx_log "speedtest failed server=$id detail=temp-file-failed"
+        return 1
+    fi
+    if ! _ul1=$(hx_speed_ul_once "$port" "$td/up1.bin" "$td/ul1.err"); then
+        _detail=$(hx_speed_err_detail "$td/ul1.err")
+        hx_speed_cleanup "$td" "$xpid"
+        SPEED_JSON=$(jq -n --arg e "Не удалось отправить тестовый файл через туннель${_detail:+: $_detail}" '{ok:false,error:$e}')
+        hx_log "speedtest failed server=$id detail=upload-failed"
+        return 1
+    fi
+    set -- $_ul1; _up_bps=$1; _up_bytes=$2
+    if [ "$st_mode" != "auto" ] && awk -v s="$_up_bps" 'BEGIN { exit !(s >= 800000) }'; then
+        if dd if=/dev/zero of="$td/up4.bin" bs=1024 count=4096 2>/dev/null && [ -s "$td/up4.bin" ]; then
+            if _ul2=$(hx_speed_ul_once "$port" "$td/up4.bin" "$td/ul2.err"); then
+                set -- $_ul2; _up_bps=$1; _up_bytes=$2
+            fi
+        fi
+    fi
+
+    hx_speed_cleanup "$td" "$xpid"
+    _down_mbps=$(awk -v b="$_down_bps" 'BEGIN { printf "%.2f", b * 8 / 1000000 }')
+    _up_mbps=$(awk -v b="$_up_bps" 'BEGIN { printf "%.2f", b * 8 / 1000000 }')
+    SPEED_JSON=$(jq -n --arg id "$id" --argjson down "$_down_mbps" --argjson up "$_up_mbps" \
+        --argjson db "$_down_bytes" --argjson ub "$_up_bytes" --argjson ts "$(now_ts)" \
+        '{ok:true, id:$id, down_mbps:$down, up_mbps:$up, down_bytes:$db, up_bytes:$ub, ts:$ts}')
+    hx_log "speedtest ok server=$id down=${_down_mbps}Mbps up=${_up_mbps}Mbps"
+    return 0
+}
+
+# ---------------------------------------------------------------- auto-select
+
+hx_auto_select_run() { # [$1 = schedule|failover] auto speedtest participating servers and apply fastest; 0 done, 1 deferred
+    _as_mode="${1:-schedule}"
+    _as_enabled=$(jq -r '.auto_select.enabled // false' "$HX_STATE" 2>/dev/null)
+    [ "$_as_enabled" = "true" ] || return 0
+    _as_now=$(now_ts)
+    _as_req=$(jq -r '.auto_select.run_requested // 0' "$HX_STATE" 2>/dev/null)
+    case "$_as_req" in ''|*[!0-9]*) _as_req=0 ;; esac
+    _as_last=$(jq -r '.auto_select.last_run // 0' "$HX_STATE" 2>/dev/null)
+    case "$_as_last" in ''|*[!0-9]*) _as_last=0 ;; esac
+    if [ "$_as_mode" != "failover" ] && [ "$_as_req" = "0" ] && [ $((_as_now - _as_last)) -lt 10800 ]; then
+        return 0
+    fi
+    if [ "$_as_mode" = "failover" ]; then
+        _as_trigger="failover"
+    elif [ "$_as_req" -gt 0 ] 2>/dev/null; then
+        _as_trigger="manual"
+    else
+        _as_trigger="schedule"
+    fi
+
+    _as_ex=$(jq -c '.auto_select.exclude // []' "$HX_STATE" 2>/dev/null)
+    _as_ids=$(jq -r --argjson ex "$_as_ex" '.subscriptions[].servers[] | select(.id as $id | ($ex | index($id)) == null) | .id' "$HX_STATE" 2>/dev/null)
+    _as_total=$(printf '%s\n' "$_as_ids" | grep -c . 2>/dev/null)
+    [ -n "$_as_total" ] || _as_total=0
+    _as_start_req="$_as_req"
+    _as_res="$HX_RUN/auto-select.res.$$.json"
+    if ! printf '{}' > "$_as_res" 2>/dev/null; then
+        hx_log "auto-select failed: temp file"
+        return 1
+    fi
+    chmod 600 "$_as_res" 2>/dev/null
+
+    if [ "$_as_total" -eq 0 ]; then
+        if hx_lock; then
+            jq --argjson ts "$_as_now" --argjson sreq "$_as_start_req" --arg trig "$_as_trigger" '
+                .auto_select = ((.auto_select // {}) + {
+                    last_run: $ts, last_trigger: $trig, last_winner: "", last_winner_name: "",
+                    last_decision: "no-candidates", last_error: "",
+                    run_requested: (if ((.auto_select.run_requested // 0) > 0 and (.auto_select.run_requested // 0) != $sreq) then .auto_select.run_requested else 0 end)
+                })' "$HX_STATE" | hx_state_save
+            hx_unlock
+        fi
+        rm -f "$_as_res" "$HX_RUN/auto-select.progress"
+        hx_log "auto-select no-candidates"
+        return 0
+    fi
+
+    _as_done=0
+    for _as_sid in $_as_ids; do
+        if [ "$(jq -r '.auto_select.enabled // false' "$HX_STATE" 2>/dev/null)" != "true" ]; then
+            rm -f "$_as_res" "$HX_RUN/auto-select.progress"
+            hx_log "auto-select cancelled"
+            return 0
+        fi
+        _as_sname=$(jq -r --arg id "$_as_sid" '[.subscriptions[].servers[] | select(.id == $id)][0].name // $id' "$HX_STATE" 2>/dev/null)
+        _as_prog=$(jq -n --argjson done "$_as_done" --argjson total "$_as_total" --arg id "$_as_sid" --arg name "$_as_sname" --argjson started "$_as_now" \
+            '{running:true, done:$done, total:$total, id:$id, name:$name, started:$started}')
+        printf '%s' "$_as_prog" > "$HX_RUN/.auto-progress.$$" 2>/dev/null \
+            && mv "$HX_RUN/.auto-progress.$$" "$HX_RUN/auto-select.progress" 2>/dev/null
+        if [ -d "$HX_RUN/auto-select.lock" ]; then
+            now_ts > "$HX_RUN/auto-select.lock/ts" 2>/dev/null
+        fi
+        if ! hx_speed_lock_acquire; then
+            rm -f "$_as_res" "$HX_RUN/auto-select.progress"
+            hx_log "auto-select deferred: speedtest busy"
+            return 1
+        fi
+        hx_speedtest_server "$_as_sid" auto
+        _as_rc=$?
+        hx_speed_lock_release
+        if [ "$_as_rc" = "0" ] && printf '%s' "$SPEED_JSON" | jq -e '.ok == true' >/dev/null 2>&1; then
+            _as_r=$(printf '%s' "$SPEED_JSON" | jq -c '{ok:true, down_mbps:(.down_mbps // 0), up_mbps:(.up_mbps // 0), down_bytes:(.down_bytes // 0), up_bytes:(.up_bytes // 0), ts:(.ts // 0)}')
+        else
+            _as_e=$(printf '%s' "$SPEED_JSON" | jq -r '.error // "ошибка теста"' 2>/dev/null | tr '\r\n' '  ' | sed -E 's/[A-Za-z0-9_+\/=-]{24,}/<redacted>/g' | cut -c1-160)
+            [ -n "$_as_e" ] || _as_e="ошибка теста"
+            _as_r=$(jq -cn --arg e "$_as_e" --argjson ts "$(now_ts)" '{ok:false, down_mbps:0, up_mbps:0, down_bytes:0, up_bytes:0, ts:$ts, error:$e}')
+        fi
+        if jq --arg id "$_as_sid" --argjson r "$_as_r" '. + {($id): $r}' "$_as_res" > "$_as_res.2" 2>/dev/null; then
+            mv "$_as_res.2" "$_as_res"
+        else
+            rm -f "$_as_res.2"
+        fi
+        _as_done=$((_as_done + 1))
+    done
+
+    _as_best=$(jq -r '
+        to_entries | map(select(.value.ok == true)) |
+        sort_by(-(.value.down_mbps // 0), -(.value.up_mbps // 0), .key) |
+        if length > 0 then .[0].key else "" end
+    ' "$_as_res" 2>/dev/null)
+    _as_active=$(jq -r '.active_server // ""' "$HX_STATE" 2>/dev/null)
+    _as_wname=""
+    if [ -n "$_as_best" ]; then
+        _as_wname=$(jq -r --arg id "$_as_best" '[.subscriptions[].servers[] | select(.id == $id)][0].name // $id' "$HX_STATE" 2>/dev/null)
+    fi
+    _as_action=""
+    _as_error=""
+    if [ -z "$_as_best" ]; then
+        _as_action="no-working"
+        _as_error="Ни одно соединение не прошло тест"
+    elif [ "$_as_best" = "$_as_active" ]; then
+        _as_action="kept"
+    else
+        _as_switch=1
+        if [ -n "$_as_active" ] && jq -e --arg id "$_as_active" '.[$id].ok == true' "$_as_res" >/dev/null 2>&1; then
+            _as_wd=$(jq -r --arg id "$_as_best" '.[$id].down_mbps // 0' "$_as_res")
+            _as_ad=$(jq -r --arg id "$_as_active" '.[$id].down_mbps // 0' "$_as_res")
+            if awk -v w="$_as_wd" -v a="$_as_ad" 'BEGIN { exit !(w >= a * 1.15 && w >= a + 1.0) }'; then
+                _as_switch=1
+            else
+                _as_switch=0
+                _as_action="best-kept"
+            fi
+        fi
+        [ "$_as_switch" = "1" ] && _as_action="switch"
+    fi
+
+    _as_now2=$(now_ts)
+    _as_applied=0
+    if ! hx_lock; then
+        rm -f "$_as_res" "$HX_RUN/auto-select.progress"
+        hx_log "auto-select failed: state lock timeout"
+        return 1
+    fi
+    if [ "$(jq -r '.auto_select.enabled // false' "$HX_STATE" 2>/dev/null)" != "true" ]; then
+        _as_action="cancelled"
+        _as_error=""
+    elif [ "$_as_action" = "switch" ]; then
+        if hx_apply_server "$_as_best"; then
+            _as_action="switched"
+            _as_applied="$_as_now2"
+        else
+            _as_action="apply-failed"
+            _as_error=$(printf '%s' "${APPLY_OUT:-ошибка применения}" | tr '\r\n' '  ' | sed -E 's/[A-Za-z0-9_+\/=-]{24,}/<redacted>/g' | cut -c1-180)
+            [ -n "$_as_error" ] || _as_error="ошибка применения"
+        fi
+    fi
+    _as_res_json=$(cat "$_as_res" 2>/dev/null)
+    [ -n "$_as_res_json" ] || _as_res_json='{}'
+    jq --argjson res "$_as_res_json" --argjson ts "$_as_now" \
+       --arg winner "$_as_best" --arg wname "$_as_wname" \
+       --arg decision "$_as_action" --arg err "$_as_error" --arg trig "$_as_trigger" \
+       --argjson applied "$_as_applied" --argjson sreq "$_as_start_req" '
+       .auto_select = ((.auto_select // {}) + {
+         results: ((.auto_select.results // {}) + $res),
+         last_run: $ts,
+         last_trigger: $trig,
+         last_winner: $winner,
+         last_winner_name: $wname,
+         last_applied: (if $applied > 0 then $applied else (.auto_select.last_applied // 0) end),
+         last_decision: $decision,
+         last_error: $err,
+         run_requested: (if ((.auto_select.run_requested // 0) > 0 and (.auto_select.run_requested // 0) != $sreq) then .auto_select.run_requested else 0 end)
+       })' "$HX_STATE" | hx_state_save || true
+    hx_unlock
+    rm -f "$_as_res" "$_as_res.2" "$HX_RUN/auto-select.progress" "$HX_RUN/.auto-progress.$$"
+    hx_log "auto-select done trigger=$_as_trigger decision=$_as_action winner=$_as_best"
+    return 0
+}
+
+# ---------------------------------------------------------------- availability watchdog
+
+HX_HEALTH_FILE="${HX_HEALTH_FILE:-$HX_RUN/health.json}"
+HX_HEALTH_SOCKS_PORT="${HX_HEALTH_SOCKS_PORT:-1182}"
+HX_HEALTH_INTERVAL="${HX_HEALTH_INTERVAL:-30}"
+HX_HEALTH_FAILOVER_COOLDOWN="${HX_HEALTH_FAILOVER_COOLDOWN:-60}"
+HX_HEALTH_NOWORK_BACKOFF="${HX_HEALTH_NOWORK_BACKOFF:-300}"
+
+hx_health_write() { # $1 now $2 enabled $3 ok(true|false|null) $4 latency_ms|null $5 error $6 local $7 fail_count $8 failover_ts $9 active
+    _hw_tmp="$HX_HEALTH_FILE.$$"
+    umask 077
+    if jq -cn \
+        --argjson now "$1" --argjson enabled "$2" --argjson ok "$3" \
+        --argjson lat "$4" --arg err "$5" --argjson local "$6" \
+        --argjson fail "$7" --argjson fts "$8" --arg active "$9" \
+        '{enabled:$enabled, ok:$ok, ts:$now, latency_ms:$lat, error:$err,
+          local:$local, fail_count:$fail, failover_ts:$fts, active:$active}' \
+        > "$_hw_tmp" 2>/dev/null; then
+        mv "$_hw_tmp" "$HX_HEALTH_FILE" 2>/dev/null || rm -f "$_hw_tmp" 2>/dev/null
+    else
+        rm -f "$_hw_tmp" 2>/dev/null
+    fi
+}
+
+hx_health_ping() { # sets HEALTH_OK (0|1), HEALTH_LATENCY_MS, HEALTH_ERR
+    HEALTH_OK=0; HEALTH_LATENCY_MS=0; HEALTH_ERR=""
+    _hp_err="$HX_RUN/.health.err.$$"
+    _hp_out=$(curl -sS --fail --socks5-hostname "127.0.0.1:$HX_HEALTH_SOCKS_PORT" \
+        --connect-timeout 3 --max-time 5 -o /dev/null \
+        -w '%{http_code} %{time_total}' \
+        "https://www.cloudflare.com/cdn-cgi/trace" 2>"$_hp_err")
+    _hp_rc=$?
+    if [ "$_hp_rc" = "0" ]; then
+        _hp_code=$(printf '%s' "$_hp_out" | awk '{print $1}')
+        _hp_t=$(printf '%s' "$_hp_out" | awk '{print $2}')
+        if [ "$_hp_code" = "200" ]; then
+            HEALTH_OK=1
+            HEALTH_LATENCY_MS=$(awk -v t="$_hp_t" 'BEGIN { printf "%.0f", t * 1000 }')
+        else
+            HEALTH_ERR="HTTP ${_hp_code:-?}"
+        fi
+    else
+        _hp_detail=$(hx_speed_err_detail "$_hp_err")
+        HEALTH_ERR="${_hp_detail:-Нет ответа через туннель}"
+    fi
+    rm -f "$_hp_err" 2>/dev/null
+}
+
+hx_health_start_failover() { # spawn background failover speedtest worker (overridable in tests)
+    ( /opt/etc/hrenvpn-xray/auto-select.sh failover >/dev/null 2>&1 & )
+}
+
+hx_health_tick() { # one availability check; starts failover speedtest when active is unavailable
+    _ht_now=$(now_ts)
+    _ht_active=$(jq -r '.active_server // ""' "$HX_STATE" 2>/dev/null)
+    _ht_enabled=$(jq -r '.auto_select.enabled // false' "$HX_STATE" 2>/dev/null)
+    _ht_prev_ok=""
+    _ht_prev_fail=0
+    _ht_prev_failover=0
+    if [ -f "$HX_HEALTH_FILE" ]; then
+        _ht_prev=$(cat "$HX_HEALTH_FILE" 2>/dev/null)
+        if printf '%s' "$_ht_prev" | jq -e 'type == "object"' >/dev/null 2>&1; then
+            _ht_prev_ok=$(printf '%s' "$_ht_prev" | jq -r 'if .ok == true then "true" elif .ok == false then "false" else "" end' 2>/dev/null)
+            _ht_prev_fail=$(printf '%s' "$_ht_prev" | jq -r '.fail_count // 0' 2>/dev/null)
+            _ht_prev_failover=$(printf '%s' "$_ht_prev" | jq -r '.failover_ts // 0' 2>/dev/null)
+        fi
+    fi
+    case "$_ht_prev_fail" in ''|*[!0-9]*) _ht_prev_fail=0 ;; esac
+    case "$_ht_prev_failover" in ''|*[!0-9]*) _ht_prev_failover=0 ;; esac
+
+    if [ "$_ht_enabled" != "true" ]; then
+        hx_health_write "$_ht_now" false null null "" false 0 "$_ht_prev_failover" "$_ht_active" || true
+        return 0
+    fi
+
+    if ! hx_port_listening "$HX_HEALTH_SOCKS_PORT"; then
+        _ht_fail=$((_ht_prev_fail + 1))
+        if [ "$_ht_prev_ok" != "false" ]; then
+            hx_log "health check local unavailable: xray socks port not listening"
+        fi
+        hx_health_write "$_ht_now" true false null "Локальный Xray не запущен" true "$_ht_fail" "$_ht_prev_failover" "$_ht_active" || true
+        return 0
+    fi
+
+    hx_health_ping
+    if [ "$HEALTH_OK" = "1" ]; then
+        if [ "$_ht_prev_ok" = "false" ]; then
+            hx_log "health check ok active=$_ht_active latency_ms=$HEALTH_LATENCY_MS"
+        fi
+        hx_health_write "$_ht_now" true true "$HEALTH_LATENCY_MS" "" false 0 "$_ht_prev_failover" "$_ht_active" || true
+        return 0
+    fi
+
+    _ht_fail=$((_ht_prev_fail + 1))
+    if [ "$_ht_prev_ok" != "false" ]; then
+        hx_log "health check failed active=$_ht_active fail_count=$_ht_fail"
+    fi
+
+    _ht_can=1
+    _ht_why=""
+    if [ -d "$HX_RUN/auto-select.lock" ]; then
+        _ht_lts=$(cat "$HX_RUN/auto-select.lock/ts" 2>/dev/null || echo 0)
+        case "$_ht_lts" in ''|*[!0-9]*) _ht_lts=0 ;; esac
+        if [ "$_ht_lts" -eq 0 ] || [ $((_ht_now - _ht_lts)) -le 1800 ] 2>/dev/null; then
+            _ht_can=0; _ht_why="auto-busy"
+        fi
+    fi
+    if [ "$_ht_can" = "1" ] && [ "$_ht_prev_failover" -gt 0 ] \
+        && [ $((_ht_now - _ht_prev_failover)) -lt "$HX_HEALTH_FAILOVER_COOLDOWN" ] 2>/dev/null; then
+        _ht_can=0; _ht_why="cooldown"
+    fi
+    _ht_ldec=$(jq -r '.auto_select.last_decision // ""' "$HX_STATE" 2>/dev/null)
+    _ht_lrun=$(jq -r '.auto_select.last_run // 0' "$HX_STATE" 2>/dev/null)
+    case "$_ht_lrun" in ''|*[!0-9]*) _ht_lrun=0 ;; esac
+    if [ "$_ht_can" = "1" ] && [ "$_ht_ldec" = "no-working" ] \
+        && [ $((_ht_now - _ht_lrun)) -lt "$HX_HEALTH_NOWORK_BACKOFF" ] 2>/dev/null; then
+        _ht_can=0; _ht_why="no-working-backoff"
+    fi
+    _ht_cand=0
+    if [ "$_ht_can" = "1" ]; then
+        _ht_ex=$(jq -c '.auto_select.exclude // []' "$HX_STATE" 2>/dev/null)
+        [ -n "$_ht_ex" ] || _ht_ex='[]'
+        _ht_cand=$(jq -r --argjson ex "$_ht_ex" \
+            '[.subscriptions[].servers[] | select(.id as $id | ($ex | index($id)) == null)] | length' \
+            "$HX_STATE" 2>/dev/null)
+        case "$_ht_cand" in ''|*[!0-9]*) _ht_cand=0 ;; esac
+        if [ "$_ht_cand" -le 0 ]; then
+            _ht_can=0; _ht_why="no-candidates"
+        fi
+    fi
+
+    if [ "$_ht_can" = "1" ]; then
+        _ht_failover_ts="$_ht_now"
+        hx_log "health failover trigger active=$_ht_active candidates=$_ht_cand"
+        hx_health_start_failover
+    else
+        _ht_failover_ts="$_ht_prev_failover"
+        if [ "$_ht_fail" -eq 1 ]; then
+            hx_log "health failover skipped active=$_ht_active reason=$_ht_why"
+        fi
+    fi
+    hx_health_write "$_ht_now" true false null "$HEALTH_ERR" false "$_ht_fail" "$_ht_failover_ts" "$_ht_active" || true
+    return 0
+}
+
+# ---------------------------------------------------------------- logs
+
+hx_tail_log() { # $1 file $2 lines
+    [ -f "$1" ] || return 0
+    tail -n "${2:-120}" "$1" 2>/dev/null | hx_strip_ansi | tr -d '\000' | cut -c1-400
+}
+
+# ---------------------------------------------------------------- traffic (online speed)
+
+HX_TRAFFIC_SAMPLE="$HX_RUN/traffic.sample"
+
+hx_traffic_iface() { # active uplink netdev for the Xray connection
+    _if=$(hx_uplink_iface)
+    if [ -z "$_if" ] || [ ! -d "/sys/class/net/$_if" ]; then
+        _if=$(ip route show default 2>/dev/null | awk 'NR == 1 { for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit } }')
+    fi
+    case "$_if" in
+        ''|*[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    [ -d "/sys/class/net/$_if" ] || return 1
+    printf '%s' "$_if"
+}
+
+hx_traffic_read() { # echoes "source iface rx tx rxspeed txspeed label" or returns 1
+    # Prefer the native NDMS Proxy0 interface: it carries exactly the Xray
+    # traffic of the active connection, including every proxied client.
+    # rxspeed/txspeed are NDMS's own smoothed rates in bit/s — the same values
+    # the Keenetic app displays; '-' means unavailable (use counter delta).
+    _p=$(ndmc -c "show interface Proxy0 stat" 2>/dev/null) || _p=""
+    if [ -n "$_p" ]; then
+        _rx=$(printf '%s\n' "$_p" | awk '/rxbytes:/ { print $2; exit }')
+        _tx=$(printf '%s\n' "$_p" | awk '/txbytes:/ { print $2; exit }')
+        _rs=$(printf '%s\n' "$_p" | awk '/rxspeed:/ { print $2; exit }')
+        _ts=$(printf '%s\n' "$_p" | awk '/txspeed:/ { print $2; exit }')
+        case "$_rx" in ''|*[!0-9]*) _rx="" ;; esac
+        case "$_tx" in ''|*[!0-9]*) _tx="" ;; esac
+        case "$_rs" in ''|*[!0-9]*) _rs="-" ;; esac
+        case "$_ts" in ''|*[!0-9]*) _ts="-" ;; esac
+        if [ -n "$_rx" ] && [ -n "$_tx" ]; then
+            printf 'proxy0 Proxy0 %s %s %s %s Xray / Proxy0\n' "$_rx" "$_tx" "$_rs" "$_ts"
+            return 0
+        fi
+    fi
+    # Fallback: kernel counters of the configured uplink (or default route).
+    _if=$(hx_traffic_iface) || return 1
+    _rx=$(cat "/sys/class/net/$_if/statistics/rx_bytes" 2>/dev/null)
+    _tx=$(cat "/sys/class/net/$_if/statistics/tx_bytes" 2>/dev/null)
+    case "$_rx" in ''|*[!0-9]*) return 1 ;; esac
+    case "$_tx" in ''|*[!0-9]*) return 1 ;; esac
+    printf 'iface %s %s %s - - Uplink / %s\n' "$_if" "$_rx" "$_tx" "$_if"
+}
+
+hx_traffic_json() { # online counters + rates (bytes/s), cached between calls
+    _unix=$(now_ts)
+    _mono=$(awk '{ print $1 }' /proc/uptime 2>/dev/null)
+    _running=0
+    hx_xray_running && _running=1
+    _sample=$(hx_traffic_read) || {
+        jq -cn --argjson run "$_running" --argjson ts "$_unix" \
+            '{ok:true, available:false, error:"Нет доступа к счётчикам интерфейса", xray_running:$run, ts:$ts}'
+        return 0
+    }
+    set -- $_sample
+    _src=$1; _iface=$2; _rx=$3; _tx=$4; _rs=$5; _ts=$6
+    shift 6
+    _label="$*"
+
+    _pts=0; _psrc=""; _pif=""; _prx=0; _ptx=0
+    if [ -f "$HX_TRAFFIC_SAMPLE" ]; then
+        read -r _pts _psrc _pif _prx _ptx < "$HX_TRAFFIC_SAMPLE" 2>/dev/null || {
+            _pts=0; _psrc=""; _pif=""; _prx=0; _ptx=0
+        }
+    fi
+    case "$_pts" in ''|*[!0-9.]*) _pts=0 ;; esac
+    case "$_prx" in ''|*[!0-9]*) _prx=0 ;; esac
+    case "$_ptx" in ''|*[!0-9]*) _ptx=0 ;; esac
+    if [ "$_psrc" = "$_src" ] && [ "$_pif" = "$_iface" ]; then
+        _calc=$(awk -v t="$_mono" -v pt="$_pts" -v rx="$_rx" -v prx="$_prx" -v tx="$_tx" -v ptx="$_ptx" 'BEGIN {
+            dt = t - pt
+            if (dt < 0.05) dt = 0
+            rxb = 0; txb = 0
+            if (dt > 0 && rx >= prx && tx >= ptx) {
+                rxb = (rx - prx) / dt
+                txb = (tx - ptx) / dt
+            }
+            printf "%.0f %.0f %.3f", rxb, txb, dt
+        }')
+    else
+        _calc="0 0 0.000"
+    fi
+    set -- $_calc
+    _rxb=$1; _txb=$2; _dt=$3
+
+    case "$_rs" in ''|*[!0-9]*) _rs="" ;; esac
+    case "$_ts" in ''|*[!0-9]*) _ts="" ;; esac
+    if [ "$_src" = "proxy0" ] && [ -n "$_rs" ] && [ -n "$_ts" ]; then
+        # Use NDMS native smoothed speed (bit/s -> bytes/s for the API/frontend).
+        set -- $(awk -v r="$_rs" -v t="$_ts" 'BEGIN { printf "%.0f %.0f", r / 8, t / 8 }')
+        _rxb=$1; _txb=$2
+    fi
+
+    umask 077
+    printf '%s %s %s %s %s\n' "$_mono" "$_src" "$_iface" "$_rx" "$_tx" > "$HX_TRAFFIC_SAMPLE.$$" 2>/dev/null \
+        && mv "$HX_TRAFFIC_SAMPLE.$$" "$HX_TRAFFIC_SAMPLE" 2>/dev/null
+
+    jq -cn --arg src "$_src" --arg iface "$_iface" --arg label "$_label" \
+        --argjson rx "$_rx" --argjson tx "$_tx" \
+        --argjson rxb "$_rxb" --argjson txb "$_txb" --argjson dt "$_dt" \
+        --argjson ts "$_unix" --argjson run "$_running" \
+        '{ok:true, available:true, source:$src, iface:$iface, label:$label,
+          rx_bytes:$rx, tx_bytes:$tx, rx_bps:$rxb, tx_bps:$txb,
+          interval_s:$dt, ts:$ts, xray_running:$run}'
+}

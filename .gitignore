@@ -1,0 +1,17 @@
+# Runtime state, credentials and local backups (never commit)
+state.json
+state.json.*
+router_hwid
+auth.conf
+initial-password.txt
+backups/
+*.log
+*.token
+*.key
+*.pem
+.env
+
+# Generated local config / packages
+router/opt/etc/hrenvpn-xray/lighttpd.conf
+*.tar.gz
+*.zip

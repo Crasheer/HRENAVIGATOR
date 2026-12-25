@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>HRENAVIGATOR — панель Xray для Keenetic</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23c8ff5a'/%3E%3Ctext x='32' y='45' font-family='Arial' font-size='38' font-weight='800' text-anchor='middle' fill='%23080b09'%3EH%3C/text%3E%3C/svg%3E">
+</head>
+<body>
+
+<div id="loginView" class="login-wrap hidden">
+  <div class="login-glow" aria-hidden="true"></div>
+  <div class="login-card">
+    <div class="brand brand-lg">
+      <span class="brand-mark" aria-hidden="true">H</span>
+      <span class="brand-text">HRENAVIGATOR</span>
+    </div>
+    <h1 class="login-title">Панель Xray для Keenetic</h1>
+    <p class="login-sub">XKeen · VLESS Reality / TLS / XHTTP · Авто-балансировщик</p>
+    <form id="loginForm" autocomplete="off">
+      <label class="field">
+        <span class="field-label">Логин веб-интерфейса роутера</span>
+        <input id="loginUser" class="input" type="text" name="login" placeholder="admin" autocomplete="username" autocapitalize="off" spellcheck="false" required autofocus>
+      </label>
+      <label class="field">
+        <span class="field-label">Пароль веб-интерфейса роутера</span>
+        <input id="loginPass" class="input" type="password" name="password" placeholder="••••••••••••" autocomplete="current-password" required>
+      </label>
+      <div id="loginError" class="form-error hidden"></div>
+      <button id="loginBtn" class="btn btn-lime btn-block" type="submit">Войти</button>
+    </form>
+    <p class="login-note">Доступ только из локальной сети. Панель проверяет логин и пароль через авторизацию Keenetic (NDMS) и не хранит пароль роутера.</p>
+  </div>
+</div>
+
+<div id="app" class="hidden">
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">H</span>
+        <span class="brand-text">HRENAVIGATOR</span>
+        <span class="brand-chip">для Keenetic</span>
+      </div>
+      <nav class="nav" id="mainNav" aria-label="Разделы">
+        <button class="nav-link is-active" data-view="servers" type="button">Серверы</button>
+        <button class="nav-link" data-view="subs" type="button">Подписки</button>
+        <button class="nav-link" data-view="control" type="button">Управление</button>
+        <button class="nav-link" data-view="logs" type="button">Журнал</button>
+      </nav>
+      <div class="topbar-right">
+        <span id="topState" class="pill pill-muted"><span class="dot"></span><span id="topStateText">…</span></span>
+        <button id="logoutBtn" class="btn btn-ghost btn-sm" type="button">Выйти</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main">
+    <!-- ================= Серверы ================= -->
+    <section id="view-servers" class="view">
+      <div class="hero card">
+        <div class="hero-main">
+          <div class="eyebrow">XKeen · Xray-core</div>
+          <h1 class="hero-title">
+            <span id="heroDot" class="status-dot status-dot-off"></span>
+            <span id="heroState">Проверка состояния…</span>
+          </h1>
+          <div class="hero-sub" id="heroSub">—</div>
+          <div class="hero-actions">
+            <button class="btn btn-lime" data-xkeen="start" type="button">Запустить</button>
+            <button class="btn btn-outline" data-xkeen="restart" type="button">Перезапустить</button>
+            <button class="btn btn-outline btn-danger-outline" data-xkeen="stop" type="button">Остановить</button>
+            <button class="btn btn-ghost" id="probeActiveBtn" type="button">Проверить соединение</button>
+          </div>
+          <div id="probeResult" class="probe-result hidden"></div>
+        </div>
+        <div class="hero-stats">
+          <div class="stat">
+            <div class="stat-label">Активный сервер</div>
+            <div class="stat-value stat-value-sm" id="statActive">—</div>
+            <div class="stat-sub" id="statActiveSub">не выбран</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Свободно RAM</div>
+            <div class="stat-value" id="statRam">—</div>
+            <div class="stat-sub" id="statRamSub">из —</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Свободно на /opt</div>
+            <div class="stat-value" id="statDisk">—</div>
+            <div class="stat-sub">USB-накопитель Entware</div>
+          </div>
+          <div class="stat">
+            <div class="stat-label">Порт прокси</div>
+            <div class="stat-value" id="statPort">—</div>
+            <div class="stat-sub" id="statUptime">uptime —</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card traffic-card">
+        <div class="traffic-head">
+          <div>
+            <div class="eyebrow">Онлайн-график</div>
+            <h2 class="traffic-title">Скорость активного соединения</h2>
+            <div class="traffic-iface" id="trafficIface">—</div>
+          </div>
+          <span id="trafficState" class="pill pill-muted"><span class="dot"></span><span id="trafficStateText">…</span></span>
+        </div>
+        <div class="traffic-stats">
+          <div class="traffic-stat">
+            <span class="traffic-dot traffic-dot-rx" aria-hidden="true"></span>
+            <span class="traffic-stat-label">Входящая</span>
+            <span class="traffic-stat-value" id="trafficRx">—</span>
+          </div>
+          <div class="traffic-stat">
+            <span class="traffic-dot traffic-dot-tx" aria-hidden="true"></span>
+            <span class="traffic-stat-label">Исходящая</span>
+            <span class="traffic-stat-value" id="trafficTx">—</span>
+          </div>
+          <div class="traffic-total" id="trafficTotals">—</div>
+        </div>
+        <div class="traffic-chart-wrap">
+          <canvas id="trafficChart" class="traffic-chart" aria-label="График входящей и исходящей скорости за последние 3 минуты"></canvas>
+          <div id="trafficEmpty" class="traffic-empty">Ожидание данных…</div>
+        </div>
+        <div class="traffic-foot">
+          <span class="traffic-legend"><span class="traffic-dot traffic-dot-rx" aria-hidden="true"></span>загрузка</span>
+          <span class="traffic-legend"><span class="traffic-dot traffic-dot-tx" aria-hidden="true"></span>отдача</span>
+          <span class="traffic-window">последние 3 минуты</span>
+          <span class="traffic-scale" id="trafficScale"></span>
+        </div>
+      </div>
+
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">Серверы подписок</h2>
+          <p class="section-sub">Reality / TLS · XHTTP / TCP и авто-профили подписки. Подключение применяется к Xray на роутере.</p>
+        </div>
+        <div class="section-actions">
+          <button class="btn btn-outline btn-sm" id="pingAllBtn" type="button">Пинг всех</button>
+          <button class="btn btn-ghost btn-sm" id="refreshAllBtn" type="button">Обновить подписки</button>
+        </div>
+      </div>
+      <div class="card auto-card sub-auto-card hidden" id="subAutoCard">
+        <div class="auto-main">
+          <div class="eyebrow">Автообновление</div>
+          <div class="auto-title">Подписки по расписанию</div>
+          <div class="auto-status" id="subAutoStatus">Автообновление выключено</div>
+        </div>
+        <div class="auto-controls">
+          <label class="switch-wrap" title="Автоматически обновлять подписки по расписанию">
+            <input id="subAutoEnabled" type="checkbox">
+            <span class="switch-slider"></span>
+            <span class="switch-label-text">Автообновление</span>
+          </label>
+          <label class="auto-interval-wrap" for="subAutoInterval">
+            <span class="auto-interval-label">Интервал</span>
+            <select class="input auto-interval-select" id="subAutoInterval" title="Как часто обновлять подписки">
+              <option value="3600">каждый час</option>
+              <option value="10800">каждые 3 часа</option>
+              <option value="21600">каждые 6 часов</option>
+              <option value="43200">каждые 12 часов</option>
+              <option value="86400">раз в сутки</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div class="card auto-card">
+        <div class="auto-main">
+          <div class="eyebrow">Автовыбор</div>
+          <div class="auto-title">Самый быстрый туннель</div>
+          <div class="auto-status" id="autoStatus">Автовыбор выключен</div>
+          <div class="auto-health hidden" id="autoHealth"></div>
+        </div>
+        <div class="auto-controls">
+          <label class="switch-wrap" title="Автоматически тестировать и выбирать самый быстрый туннель">
+            <input id="autoEnabled" type="checkbox">
+            <span class="switch-slider"></span>
+            <span class="switch-label-text">Автовыбор</span>
+          </label>
+          <button class="btn btn-outline btn-sm" id="autoRunBtn" type="button">Проверить сейчас</button>
+        </div>
+      </div>
+      <div id="subsList" class="subs-list"></div>
+      <div id="emptyServers" class="empty card hidden">
+        <div class="empty-icon">⇅</div>
+        <h3>Пока нет серверов</h3>
+        <p>Добавьте ссылку подписки — панель сама разберёт VLESS-ссылки (Reality / TLS), импортирует авто-профили «Авто» и покажет поддерживаемые серверы.</p>
+        <button class="btn btn-lime" data-goto="subs" type="button">Добавить подписку</button>
+      </div>
+    </section>
+
+    <!-- ================= Подписки ================= -->
+    <section id="view-subs" class="view hidden">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">Подписки</h2>
+          <p class="section-sub">Ссылка вида <code>https://panel.hrenvpn.com/api/sub/&lt;токен&gt;</code></p>
+        </div>
+      </div>
+
+      <div class="card form-card">
+        <form id="addSubForm" autocomplete="off">
+          <div class="form-grid">
+            <label class="field">
+              <span class="field-label">Название (необязательно)</span>
+              <input class="input" id="subName" type="text" maxlength="60" placeholder="Например, Домашний">
+            </label>
+            <label class="field">
+              <span class="field-label">Ссылка подписки</span>
+              <input class="input" id="subUrl" type="password" maxlength="600" placeholder="https://…/api/sub/…" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+          <div class="form-row">
+            <button class="btn btn-lime" id="addSubBtn" type="submit">Добавить подписку</button>
+            <button class="btn btn-ghost btn-sm" id="showUrlBtn" type="button">Показать ссылку</button>
+          </div>
+          <div id="addSubError" class="form-error hidden"></div>
+          <div id="addSubInfo" class="form-info hidden"></div>
+        </form>
+      </div>
+
+      <div class="card subs-manage-card" id="subsManageCard" hidden>
+        <h3>Текущие подписки</h3>
+        <p class="section-sub">Удаление убирает подписку и её серверы из панели. Конфиг Xray на роутере не изменится.</p>
+        <div id="subsManageList" class="subs-manage-list"></div>
+      </div>
+
+      <div class="card info-card">
+        <h3>Что поддерживается</h3>
+        <ul class="info-list">
+          <li><b>VLESS + XHTTP</b> — Reality и TLS, включая <code>encryption=mlkem768x25519plus…</code>, <code>extra</code> (mode, xPaddingBytes, xmux), <code>path</code>, <code>host</code>, <code>mode</code>.</li>
+          <li><b>VLESS + TCP</b> — Reality и TLS.</li>
+          <li><b>Авто-профили подписки</b> — JSON-конфигурации <code>Авто</code> с балансировщиком Xray (<code>leastLoad</code> + <code>burstObservatory</code>), правилами маршрутизации и набором VLESS outbounds. Применяются через <code>04_outbounds.json</code> + <code>07_hx_auto.json</code>; inbounds, DNS, логи и политики роутера не изменяются.</li>
+          <li>Ссылки других протоколов/транспортов и битые параметры <b>пропускаются</b> и показываются в счётчике «пропущено». Для авто-профилей TCP-пинг не выполняется — используйте «Проверить».</li>
+          <li>Токен подписки и полные авто-конфиги хранятся только в <code>state.json</code> (<code>600</code>) на роутере и не возвращаются в интерфейс.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- ================= Управление ================= -->
+    <section id="view-control" class="view hidden">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">Управление</h2>
+          <p class="section-sub">Служба XKeen, проверка туннеля и безопасность панели.</p>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3 class="card-title">Служба XKeen / Xray</h3>
+          <p class="muted" id="controlXkeenState">Состояние: —</p>
+          <div class="btn-row">
+            <button class="btn btn-lime" data-xkeen="start" type="button">Запустить</button>
+            <button class="btn btn-outline" data-xkeen="restart" type="button">Перезапустить</button>
+            <button class="btn btn-outline btn-danger-outline" data-xkeen="stop" type="button">Остановить</button>
+          </div>
+          <p class="hint">Маршрутизация NDMS-политик не изменяется: запускается только штатный <code>S99xkeen</code>, правила XKeen добавляются в iptables.</p>
+          <div class="btn-row">
+            <button class="btn btn-ghost" id="probeActiveBtn2" type="button">Проверить соединение через активный сервер</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3 class="card-title">Авторизация панели</h3>
+          <p class="muted">Вход выполняется с логином и паролем веб-интерфейса Keenetic.</p>
+          <p class="hint">Пароль роутера панель не хранит: каждая попытка входа проверяется через NDMS <code>/auth</code> (x-ndw2-interactive). Сессия панели действует 7 дней, привязана к IP и завершается кнопкой «Выйти».</p>
+          <p class="hint">Сменить пароль можно только в веб-интерфейсе роутера Keenetic — новая пара логина и пароля сразу используется и для входа в панель.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 class="card-title">Провайдер для Xray (uplink)</h3>
+        <p class="muted">Интерфейс, через который Xray подключается к VLESS-серверам (в авто-профиле — ко всем его VLESS outbounds). Если оставить «Авто», используется маршрут роутера по умолчанию (сейчас это может быть туннель/WireGuard).</p>
+        <div class="form-row">
+          <select class="input uplink-select" id="uplinkSelect">
+            <option value="">Авто (маршрут по умолчанию)</option>
+            <option value="ppp0">PPPoE0 (ppp0)</option>
+            <option value="ppp1">PPPoE1 (ppp1)</option>
+            <option value="eth4">WAN Ethernet (eth4)</option>
+          </select>
+          <button class="btn btn-lime" id="saveApplyUplinkBtn" type="button">Сохранить и применить</button>
+        </div>
+        <p class="hint" id="uplinkHint">Текущий uplink: —</p>
+        <p class="hint">Кнопка сохраняет uplink и сразу пересобирает и применяет активный сервер (если он выбран), перезапуская XKeen при необходимости.</p>
+      </div>
+      <div class="card info-card">
+        <h3>Бэкап и откат</h3>
+        <ul class="info-list">
+          <li>Перед каждым применением сервера сохраняется копия <code>04_outbounds.json</code> (а для авто-режима также <code>07_hx_auto.json</code>) в <code>/opt/etc/hrenvpn-xray/backups/</code>; хранятся 12 последних бэкапов каждого файла.</li>
+          <li>Если Xray не стартует с новым конфигом, панель автоматически возвращает предыдущую пару файлов и перезапускает XKeen. При переходе с обычного сервера на «Авто» и обратно <code>07_hx_auto.json</code> убирается или восстанавливается из бэкапа.</li>
+          <li>Полный бэкап состояния роутера до установки: <code>backups/home-router-xray-panel-20261219/</code> на рабочем ПК.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- ================= Журнал ================= -->
+    <section id="view-logs" class="view hidden">
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">Журнал</h2>
+          <p class="section-sub">Последние строки логов Xray и панели (без секретов).</p>
+        </div>
+        <div class="section-actions">
+          <button class="btn btn-outline btn-sm" id="logTabXray" type="button">Xray</button>
+          <button class="btn btn-ghost btn-sm" id="logTabPanel" type="button">Панель</button>
+          <button class="btn btn-ghost btn-sm" id="logsRefreshBtn" type="button">Обновить</button>
+        </div>
+      </div>
+      <div class="card log-card">
+        <div class="log-path" id="logPath">—</div>
+        <pre id="logContent" class="log-pre">Загрузка…</pre>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span>HRENAVIGATOR · лёгкая панель Xray для Keenetic</span>
+      <span id="footerActive">—</span>
+    </div>
+  </footer>
+</div>
+
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<script src="/app.js"></script>
+</body>
+</html>
