@@ -275,7 +275,7 @@ for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh; do
     install_file "$PKG/$f" "$DEST/$f" 755
 done
 
-# NDMS auth endpoint follows the LAN IP from panel.conf (default is 192.168.3.1).
+# NDMS auth endpoint follows the LAN IP from panel.conf (default is 192.168.1.1).
 sed "s|^HX_NDM_AUTH_URL=.*|HX_NDM_AUTH_URL=\"http://$HX_LISTEN_IP/auth\"|" \
     "$DEST/lib.sh" > "$DEST/lib.sh.tmp" || die "cannot configure NDMS auth URL"
 chmod 755 "$DEST/lib.sh.tmp"
