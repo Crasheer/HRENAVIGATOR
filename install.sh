@@ -16,6 +16,7 @@ LIGHTTPD="/opt/sbin/lighttpd"
 PHP_CGI="/opt/bin/php8-cgi"
 JQ="/opt/bin/jq"
 CURL="/opt/bin/curl"
+HEALTH_SOCKS_PORT=1182
 CRON_DIR="/opt/var/spool/cron/crontabs"
 CRON_FILE="$CRON_DIR/root"
 
@@ -121,6 +122,60 @@ ensure_dependencies() {
         || die "PHP sodium extension missing (opkg install php8-mod-sodium or libsodium/php8-mod-sodium)"
 }
 
+# XKeen's default 03_inbounds.json has only the redirect inbound on 1181;
+# watchdog needs a local SOCKS inbound (127.0.0.1:1182). Add it once, with
+# backup and config test; never touch 03_inbounds.json if such inbound exists.
+ensure_health_socks_inbound() {
+    _inb="$XRAY_CFG/03_inbounds.json"
+    if [ ! -f "$_inb" ]; then
+        warn "03_inbounds.json not found: watchdog will report local SOCKS unavailable"
+        return 0
+    fi
+    if jq -e --argjson p "$HEALTH_SOCKS_PORT" \
+        'any(.inbounds[]?; (.protocol // "") == "socks" and (.port // 0) == $p)' \
+        "$_inb" >/dev/null 2>&1; then
+        return 0
+    fi
+    if netstat -tuln 2>/dev/null | grep -q ":$HEALTH_SOCKS_PORT "; then
+        warn "port $HEALTH_SOCKS_PORT is already in use; health-check SOCKS inbound was not added"
+        return 0
+    fi
+    _bak="$DEST/backups/03_inbounds.pre-health-socks.json"
+    if [ ! -f "$_bak" ]; then
+        cp -p "$_inb" "$_bak" 2>/dev/null || { warn "cannot back up 03_inbounds.json; health-check SOCKS inbound was not added"; return 0; }
+        chmod 600 "$_bak" 2>/dev/null || true
+    fi
+    _tmp="$XRAY_CFG/.03_inbounds.hrenvpn.$$"
+    if ! jq --argjson p "$HEALTH_SOCKS_PORT" '
+        .inbounds = ((.inbounds // []) + [{
+          "tag": "socks-in",
+          "listen": "127.0.0.1",
+          "port": $p,
+          "protocol": "socks",
+          "settings": {"auth": "noauth", "udp": true},
+          "sniffing": {"enabled": true, "destOverride": ["http", "tls"]}
+        }])' "$_inb" > "$_tmp" 2>/dev/null; then
+        rm -f "$_tmp" 2>/dev/null || true
+        warn "cannot update 03_inbounds.json; health-check SOCKS inbound was not added"
+        return 0
+    fi
+    if ! chmod 644 "$_tmp" 2>/dev/null || ! mv -f "$_tmp" "$_inb" 2>/dev/null; then
+        rm -f "$_tmp" 2>/dev/null || true
+        warn "cannot replace 03_inbounds.json; health-check SOCKS inbound was not added"
+        return 0
+    fi
+    if ! "$XRAY_BIN" run -test -confdir "$XRAY_CFG" >/dev/null 2>&1; then
+        cp -p "$_bak" "$_inb" 2>/dev/null || true
+        warn "Xray config test failed after adding SOCKS inbound; 03_inbounds.json restored"
+        return 0
+    fi
+    say "-- Added local SOCKS inbound 127.0.0.1:$HEALTH_SOCKS_PORT for watchdog"
+    say "-- Backup: $_bak"
+    if [ -x "$XKEEN_INIT" ]; then
+        "$XKEEN_INIT" restart >/dev/null 2>&1 || warn "cannot restart XKeen; restart it manually to activate the SOCKS inbound"
+    fi
+}
+
 validate_ipv4() {
     _vip="$1"
     case "$_vip" in
@@ -204,6 +259,7 @@ done
 [ -f "$INIT_DST" ] && cp -p "$INIT_DST" "$BACKUP_DIR/S99hrenvpn-xray" 2>/dev/null || true
 [ -f "$CRON_FILE" ] && cp -p "$CRON_FILE" "$BACKUP_DIR/crontab-root.before" 2>/dev/null || true
 [ -f "$DEST/backups/04_outbounds.pre-install.json" ] && cp -p "$DEST/backups/04_outbounds.pre-install.json" "$BACKUP_DIR/04_outbounds.pre-install.json" 2>/dev/null || true
+[ -f "$XRAY_CFG/03_inbounds.json" ] && cp -p "$XRAY_CFG/03_inbounds.json" "$BACKUP_DIR/03_inbounds.json" 2>/dev/null || true
 HX_BACKUP_READY=1
 say "-- Backup: $BACKUP_DIR"
 
@@ -255,6 +311,9 @@ if [ ! -f "$DEST/backups/04_outbounds.pre-install.json" ]; then
         || die "cannot back up stock outbounds"
     chmod 600 "$DEST/backups/04_outbounds.pre-install.json"
 fi
+
+# Watchdog health check needs local SOCKS; add it once if the XKeen config lacks it.
+ensure_health_socks_inbound
 
 # Drop legacy local credentials from older panel versions.
 if [ -f "$DEST/auth.conf" ] || [ -f "$DEST/initial-password.txt" ]; then
