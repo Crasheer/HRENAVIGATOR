@@ -1,0 +1,354 @@
+# HRENAVIGATOR
+
+**Веб-панель Xray для роутеров Keenetic (XKeen + Entware).**
+
+Панель управляет VLESS-подписками (Reality / TLS, XHTTP / TCP), профилями «Авто» с балансировщиком Xray, переключением активного сервера, автовыбором быстрейшего сервера, watchdog-проверкой доступности и периодическим обновлением подписок. Вход — по логину и паролю веб-интерфейса Keenetic (NDMS); панель работает только в локальной сети роутера.
+
+- Репозиторий: <https://github.com/Crasheer/HRENAVIGATOR>
+- UI: русский, тёмная тема, без внешних зависимостей и CDN
+- Стек: BusyBox `sh`, `jq`, `awk`, `curl`, `lighttpd`, PHP CGI только для проверки пароля через NDMS
+- Целевая платформа: Keenetic + Entware (`/opt`) + XKeen / Xray-core
+
+## Возможности
+
+- **Подписки**
+  - добавление и удаление ссылок подписки;
+  - разбор `vless://` ссылок (Reality и TLS; XHTTP и TCP);
+  - импорт профилей «Авто» из JSON-конфигурации подписки Happ/INCY (балансировщик Xray, правила маршрутизации, outbounds);
+  - ручное обновление всех или одной подписки из UI и API;
+  - **автообновление по расписанию** (1 / 3 / 6 / 12 / 24 часа, по умолчанию 6 часов) через cron-worker;
+  - при ошибке или пустом ответе сохраняются кэш серверов и результаты пингов.
+- **Серверы**
+  - список серверов и авто-профилей, TCP-пинг, проверка соединения (`probe`), тест скорости;
+  - применение сервера к Xray с проверкой `xray run -test`, резервной копией и откатом при ошибке;
+  - отображение «устаревшего» активного сервера, если параметры сервера в подписке изменились.
+- **Автовыбор**
+  - тест скорости серверов и выбор быстрейшего;
+  - порог переключения (новый сервер должен быть заметно быстрее текущего);
+  - список исключённых серверов;
+  - внеочередной failover при сбое активного соединения.
+- **Watchdog**
+  - проверка доступности туннеля через локальный SOCKS Xray (работает при включённом автовыборе);
+  - после сбоя инициирует внеочередной failover-тест для выбора рабочего сервера (с cooldown и без исключённых серверов).
+- **Управление XKeen**
+  - запуск / остановка / перезапуск штатного `S99xkeen`, проверка соединения через активный сервер.
+- **Диагностика**
+  - график скорости активного соединения (счётчики `Proxy0` или uplink-интерфейса);
+  - выбор uplink-интерфейса для Xray;
+  - просмотр логов Xray и панели;
+  - статус памяти, диска, uptime, PID Xray, портов.
+- **Безопасность**
+  - авторизация выполняется через NDMS `/auth` роутера Keenetic (NDW4 Interactive с fallback NDW2), пароль не сохраняется;
+  - сессия в cookie `hx_session` (`HttpOnly`, `SameSite=Strict`, 7 дней, привязка к IP);
+  - CSRF-заголовок `X-HX: 1` для всех POST, проверка `Origin`, ограничение частоты попыток входа;
+  - CSP и запрет кэширования; интерфейс только тёмный, без переключателя темы; внешние скрипты не загружаются;
+  - `state.json` с ссылками подписок и токенами хранится только на роутере с правами `600`.
+
+## Как это работает
+
+- Панель — отдельный экземпляр `lighttpd`, который слушает только LAN-адрес роутера (по умолчанию `192.168.3.1:8095`) и не затрагивает другие экземпляры lighttpd.
+- Статика лежит в `/opt/etc/hrenvpn-xray/www`, API — `/opt/etc/hrenvpn-xray/cgi-bin/api.sh`.
+- Xray-конфигурация XKeen находится в `/opt/etc/xray/configs`. Панель меняет только:
+  - `04_outbounds.json` — outbounds `proxy`, `direct`, `block`;
+  - `07_hx_auto.json` — дополнительный файл с `routing` / `burstObservatory` / `observatory` для авто-профилей (создаётся и удаляется панелью).
+- Перед применением конфигурация проверяется `xray run -test -confdir <tmp>`. При ошибке изменения откатываются; перед изменением создаётся резервная копия в `/opt/etc/hrenvpn-xray/backups/`.
+- Фоновые задачи запускаются из cron:
+  - `ip-sync.sh` — сверка закреплённого IPv4 активного сервера с текущей DNS A-записью (каждые 2 минуты);
+  - `auto-select.sh` — плановый тест скорости и выбор сервера (не чаще раза в 3 часа при включённом автовыборе; внеочередной запуск — при failover);
+  - `watchdog.sh` — проверка доступности туннеля (цикл с интервалом 30 секунд, запускается из cron как singleton);
+  - `sub-refresh.sh` — автообновление подписок по расписанию (проверка каждую минуту, фактическое обновление — когда наступил срок или запрошен запуск).
+- Ручное и автоматическое обновление подписок используют общий lock `/tmp/hrenvpn-xray/sub-refresh.lock`; при занятом lock ручной API возвращает `409 Conflict`.
+- Состояние панели: `/opt/etc/hrenvpn-xray/state.json` (права `600`). В нём хранятся подписки, серверы, активный сервер, настройки автовыбора, автообновления и кэш результатов. Полные токены подписок и конфиги авто-профилей не возвращаются API/UI.
+- Временные файлы, сессии и блокировки: `/tmp/hrenvpn-xray` (создаётся автоматически, очищается при перезагрузке).
+- Логи: `/opt/var/log/hrenvpn-xray/panel.log`, `/opt/var/log/hrenvpn-xray/lighttpd-error.log`, `/opt/var/log/xray/error.log`.
+
+## Требования
+
+1. Роутер Keenetic с установленным **Entware** в `/opt` и доступом по SSH под `root`.
+2. Установленный **XKeen** с Xray-core:
+   - `/opt/etc/init.d/S99xkeen` (поддерживает `start|stop|restart`);
+   - `/opt/sbin/xray`;
+   - `/opt/etc/xray/configs/04_outbounds.json`;
+   - в `03_inbounds.json` должны быть inbound на порту `1181` (redirect/dokodemo-door) и локальный SOCKS `127.0.0.1:1182` для health-check watchdog. Если порты отличаются, измените константы в `lib.sh` / `ops.sh` или переменную `HX_HEALTH_SOCKS_PORT`.
+3. Пакеты Entware:
+
+```sh
+opkg update
+opkg install jq curl ca-bundle lighttpd lighttpd-mod-cgi lighttpd-mod-setenv \
+    php8 php8-cgi php8-mod-curl php8-mod-sodium
+# Если в вашем фиде mod_alias вынесен в отдельный пакет:
+opkg install lighttpd-mod-alias
+```
+
+Проверка PHP-расширений (нужны `curl` и `sodium`):
+
+```sh
+/opt/bin/php8-cgi -m | grep -E '^(curl|sodium)$'
+```
+
+4. Свободный LAN-порт (по умолчанию `8095`).
+5. Для работы входа в панель используется веб-интерфейс Keenetic (NDMS) по адресу `http://<LAN_IP>/auth`; по умолчанию `192.168.3.1`.
+
+> Установка выполняется от `root`, потому что панель редактирует конфигурацию Xray в `/opt/etc/xray/configs` и управляет `S99xkeen`.
+
+## Установка
+
+### 1. Подготовка файлов на компьютере
+
+```sh
+git clone https://github.com/Crasheer/HRENAVIGATOR.git
+cd HRENAVIGATOR
+```
+
+При необходимости сразу измените LAN-адрес и порт панели в `router/opt/etc/hrenvpn-xray/panel.conf`:
+
+```sh
+HX_LISTEN_IP=192.168.3.1
+HX_LISTEN_PORT=8095
+HX_PANEL_TITLE="hrenvpn × Keenetic"
+```
+
+Соберите архив для загрузки на роутер:
+
+```sh
+tar -czf ../HRENAVIGATOR.tar.gz .
+scp -O -P <SSH_PORT> ../HRENAVIGATOR.tar.gz root@<ROUTER_IP>:/tmp/
+```
+
+Если в архиве нужен строгий POSIX-формат (например, для старых архиваторов): `tar --format=ustar -czf ../HRENAVIGATOR.tar.gz .`
+
+### 2. Установка на роутере
+
+```sh
+ssh -p <SSH_PORT> root@<ROUTER_IP>
+
+rm -rf /tmp/HRENAVIGATOR && mkdir -p /tmp/HRENAVIGATOR
+tar -xzf /tmp/HRENAVIGATOR.tar.gz -C /tmp/HRENAVIGATOR
+cd /tmp/HRENAVIGATOR
+sh install.sh
+```
+
+`install.sh`:
+
+- проверяет наличие XKeen/Xray, lighttpd, jq, curl, PHP CGI и расширений `curl`/`sodium`;
+- создаёт или сохраняет `/opt/etc/hrenvpn-xray/panel.conf`;
+- копирует скрипты, API, UI, init-скрипт `S99hrenvpn-xray` и генерирует `lighttpd.conf` из `lighttpd.conf.in`;
+- подставляет LAN-адрес из `panel.conf` в `HX_NDM_AUTH_URL` (`lib.sh`), чтобы вход работал при нестандартном LAN-адресе;
+- делает резервную копию существующих управляемых файлов в `/opt/etc/hrenvpn-xray/backups/install-<дата>-<время>/`;
+- **не перезаписывает** `state.json`, `backups/` и пользовательские данные; для новой установки создаёт начальный `state.json` с правами `600`;
+- один раз сохраняет копию штатного `04_outbounds.json` в `backups/04_outbounds.pre-install.json`;
+- добавляет в crontab `root` (без дублирования и без удаления других задач) строки для `ip-sync.sh`, `auto-select.sh`, `watchdog.sh`, `sub-refresh.sh`;
+- проверяет синтаксис lighttpd, shell-скриптов и PHP;
+- перезапускает только экземпляр панели `S99hrenvpn-xray`.
+
+### 3. Проверка после установки
+
+```sh
+/opt/etc/init.d/S99hrenvpn-xray status
+netstat -tuln | grep ':8095 '
+```
+
+Откройте в браузере из локальной сети:
+
+```text
+http://<LAN_IP>:8095/
+```
+
+Войдите с логином и паролем веб-интерфейса Keenetic. Панель проверит их через NDMS `/auth`; логин и пароль не сохраняются в панели.
+
+### Обновление
+
+Повторите установку из свежего архива (`sh install.sh`). Существующие `state.json`, `panel.conf` и `backups/` сохраняются; в `backups/install-*` создаётся резервная копия заменяемых файлов.
+
+## Настройка
+
+### `panel.conf`
+
+`/opt/etc/hrenvpn-xray/panel.conf`:
+
+```sh
+HX_LISTEN_IP=192.168.3.1   # LAN-адрес роутера, который слушает панель
+HX_LISTEN_PORT=8095        # порт панели
+HX_PANEL_TITLE="hrenvpn × Keenetic"
+```
+
+После изменения `panel.conf` перезапустите установку (`sh install.sh`) или вручную перегенерируйте `lighttpd.conf` и перезапустите `S99hrenvpn-xray`. `install.sh` также обновляет `HX_NDM_AUTH_URL` в `lib.sh` под выбранный `HX_LISTEN_IP`.
+
+### Основные параметры `lib.sh`
+
+- `HX_NDM_AUTH_URL` — адрес NDMS `/auth` (по умолчанию `http://<LAN_IP>/auth`).
+- `HX_XRAY_CFG`, `HX_OUTBOUNDS`, `HX_AUTO_CFG` — пути конфигурации Xray.
+- `HX_XKEEN_INIT` — путь к init-скрипту XKeen.
+- `HX_DEVICE_MODEL`, `HX_DEVICE_OS` — заголовки, отправляемые при запросе подписки (`X-Device-Model`, `X-Device-OS`); при необходимости укажите модель своего роутера.
+
+### Автообновление подписок
+
+В карточке «Автообновление» на вкладке «Серверы»:
+
+- включите переключатель «Автообновление»;
+- выберите интервал: 1, 3, 6, 12 или 24 часа;
+- при включении cron сразу выполнит первое обновление, далее — по расписанию;
+- статус, время следующего запуска и ошибки отображаются в карточке и в `GET /servers` (поле `sub_auto`).
+
+Настройки хранятся в `state.json` в объекте `.sub_auto`:
+
+```json
+{"enabled": true, "interval": 21600, "last_status": "ok"}
+```
+
+При ошибке обновления статус становится `error` или `partial`, а прежние серверы и пинги в кэше сохраняются.
+
+### Автовыбор сервера
+
+В карточке «Автовыбор» на вкладке «Серверы» включите автовыбор и при необходимости отметьте исключённые серверы. При включении запускается внеочередной тест скорости; далее автовыбор работает не чаще раза в 3 часа. Watchdog может запустить внеочередной failover-тест, если активное соединение перестало отвечать.
+
+## API
+
+Базовый URL: `http://<LAN_IP>:8095/cgi-bin/api.sh/`.
+
+Ответы — JSON. Ошибки: `{"ok":false,"error":"..."}`. Для всех `POST` нужны сессионная cookie и заголовок `X-HX: 1`; тело запроса — JSON-объект.
+
+| Метод | Маршрут | Назначение |
+|---|---|---|
+| GET | `session` | Проверка сессии: `{authed, user}` |
+| POST | `login` | Вход: `{"login":"...","password":"..."}` → cookie `hx_session` |
+| POST | `logout` | Выход |
+| GET | `status` | Статус Xray/XKeen, активный сервер, система, uplink |
+| GET | `traffic` | Счётчики и скорость активного соединения |
+| GET | `servers` | Подписки, серверы, авто-профили, `auto_select`, `sub_auto` |
+| POST | `ping` | TCP-пинг `{}` или `{"id":"..."}` |
+| POST | `uplink` | Выбор uplink-интерфейса: `{"iface":"auto"}` или имя интерфейса |
+| POST | `subscriptions/add` | Добавить подписку: `{"name":"...","url":"https://..."}` |
+| POST | `subscriptions/refresh` | Обновить все `{}` или одну `{"id":"..."}` подписку; при занятом lock — `409` |
+| POST | `subscriptions/auto` | Настройки автообновления: `{"enabled":true}`, `{"interval":21600}` |
+| POST | `subscriptions/delete` | Удалить подписку: `{"id":"..."}` |
+| POST | `apply` | Применить сервер: `{"id":"..."}` |
+| POST | `auto` | Управление автовыбором: `op: "mode"`, `"pick"`, `"exclude"`, `"run"` |
+| POST | `xkeen` | Управление XKeen: `{"action":"start|stop|restart"}` |
+| POST | `probe` | Проверка соединения через сервер `{"id":"..."}` или активный |
+| POST | `speedtest` | Тест скорости сервера: `{"id":"..."}` |
+| GET | `logs?lines=200` | Логи Xray и панели (10–400 строк) |
+
+Авторизация: маршруты `session`, `login` доступны без сессии; остальные требуют действующую cookie `hx_session`. После входа можно проверить API:
+
+```sh
+# Сохраните cookie после входа
+curl -sS -c /tmp/hx-cookies.txt -H "X-HX: 1" -H "Content-Type: application/json" \
+  -d '{"login":"admin","password":"<пароль>"}' \
+  "http://<LAN_IP>:8095/cgi-bin/api.sh/login"
+
+curl -sS -b /tmp/hx-cookies.txt "http://<LAN_IP>:8095/cgi-bin/api.sh/status"
+```
+
+## Данные, резервные копии и логи
+
+| Путь | Назначение |
+|---|---|
+| `/opt/etc/hrenvpn-xray/state.json` | Состояние панели (`600`), подписки, серверы, настройки |
+| `/opt/etc/hrenvpn-xray/backups/` | Копии `04_outbounds.json`, `07_hx_auto.json`, код-бэкапы установки (`700`) |
+| `/opt/etc/hrenvpn-xray/panel.conf` | LAN-адрес, порт, заголовок |
+| `/opt/etc/hrenvpn-xray/lighttpd.conf.in` | Шаблон конфигурации lighttpd |
+| `/opt/etc/hrenvpn-xray/lighttpd.conf` | Сгенерированная конфигурация lighttpd |
+| `/opt/etc/init.d/S99hrenvpn-xray` | Управление экземпляром панели |
+| `/opt/var/log/hrenvpn-xray/panel.log` | Журнал действий и фоновых задач |
+| `/opt/var/log/hrenvpn-xray/lighttpd-error.log` | Ошибки lighttpd |
+| `/opt/var/log/xray/error.log` | Лог Xray |
+| `/tmp/hrenvpn-xray/` | Сессии, блокировки, временные файлы |
+
+**Не коммитьте** `state.json`, `router_hwid`, `backups/`, `*.token`, `*.key`, логи и файлы с реальными ссылками подписок. Они уже перечислены в `.gitignore`.
+
+## Безопасность
+
+- Панель не хранит логин и пароль Keenetic. Пароль передаётся в PHP только через stdin для проверки через NDMS `/auth` и не попадает в логи, argv или файлы.
+- Сессии хранятся в `/tmp/hrenvpn-xray/sessions` с правами `600`; cookie `hx_session` — `HttpOnly`, `SameSite=Strict`, `Max-Age=604800`; сессия привязана к IP.
+- После 3 неудачных попыток входа с одного IP за 10 минут панель отвечает `429` — это ниже порога блокировки Keenetic (5 попыток / 15 минут).
+- Панель слушает только LAN-адрес и не предназначена для публикации в интернет. Не пробрасывайте порт `8095` на WAN и не ставьте перед панелью обратный прокси без собственной защиты.
+- `state.json` содержит токены подписок и полные конфигурации авто-профилей — ограничьте доступ к роутеру и бэкапам.
+- CSP запрещает внешние скрипты, стили и фреймы; все ассеты отдаются локально.
+
+## Ограничения и заметки
+
+- Панель рассчитана на XKeen в режиме Redirect-only: TCP-трафик перенаправляется на Xray, UDP остаётся вне туннеля. Изменение `03_inbounds.json` и политик NDMS не входит в задачи панели.
+- Для авто-профилей используется JSON из ответа подписки Happ/INCY; если провайдер не отдаёт поддерживаемый JSON с `routing.balancers` и VLESS-outbounds, авто-профили не создаются, обычные VLESS-серверы продолжают работать.
+- Проверка `probe` и тест скорости создают временный экземпляр Xray с локальным SOCKS и генерируют трафик через выбранный сервер.
+- Watchdog проверяет доступность через локальный SOCKS `127.0.0.1:1182`; если в вашей конфигурации XKeen нет такого inbound, добавьте его или измените `HX_HEALTH_SOCKS_PORT` / логику health-check.
+- Пинг в списке серверов — TCP connect-time до `host:port`, он не гарантирует доступность VLESS-параметров; для реальной проверки используйте `probe`.
+- При смене LAN-адреса или порта веб-интерфейса Keenetic проверьте `HX_NDM_AUTH_URL` в `lib.sh`.
+- Проект не содержит лицензии; код предоставляется как есть.
+
+## Удаление и откат
+
+```sh
+# Остановить панель
+/opt/etc/init.d/S99hrenvpn-xray stop
+rm -f /opt/etc/init.d/S99hrenvpn-xray
+
+# Вернуть штатный outbounds и удалить авто-конфиг (до удаления каталога панели)
+cp /opt/etc/hrenvpn-xray/backups/04_outbounds.pre-install.json /opt/etc/xray/configs/04_outbounds.json
+rm -f /opt/etc/xray/configs/07_hx_auto.json
+/opt/sbin/xray run -test -confdir /opt/etc/xray/configs
+/opt/etc/init.d/S99xkeen restart
+
+# Удалить файлы панели
+rm -rf /opt/etc/hrenvpn-xray /opt/var/log/hrenvpn-xray /tmp/hrenvpn-xray
+
+# Убрать cron-строки панели из /opt/var/spool/cron/crontabs/root
+# (ip-sync.sh, auto-select.sh, watchdog.sh, sub-refresh.sh) и перезапустить cron:
+# /opt/etc/init.d/S05crond restart
+```
+
+Копия штатного `04_outbounds.pre-install.json` хранится в `backups/04_outbounds.pre-install.json` и дублируется в `backups/install-*/` при обновлениях. Сохраните её до удаления `/opt/etc/hrenvpn-xray`, если планируете вернуться к исходной конфигурации Xray.
+
+## Диагностика
+
+```sh
+# Статус панели и Xray
+/opt/etc/init.d/S99hrenvpn-xray status
+pidof xray
+netstat -tuln | grep -E ':8095|:1181'
+
+# Проверка конфигурации Xray
+/opt/sbin/xray run -test -confdir /opt/etc/xray/configs
+
+# Логи панели и фоновых задач
+tail -n 100 /opt/var/log/hrenvpn-xray/panel.log
+tail -n 50 /opt/var/log/hrenvpn-xray/lighttpd-error.log
+
+# Cron
+crontab -l 2>/dev/null || cat /opt/var/spool/cron/crontabs/root
+```
+
+Типичные проблемы:
+
+- **`401` при входе** — неверный логин/пароль Keenetic или недоступен NDMS `/auth`; проверьте `http://<LAN_IP>/auth` и `HX_NDM_AUTH_URL`.
+- **Панель не открывается** — проверьте `S99hrenvpn-xray status`, `lighttpd-error.log`, что `HX_LISTEN_IP` совпадает с LAN-адресом роутера, а порт не занят.
+- **`502` при входе** — PHP не смог обратиться к NDMS или отсутствует расширение `sodium`/`curl`.
+- **Обновление подписки зависло / `409`** — уже выполняется другое обновление; lock автоматически считается устаревшим через 900 секунд.
+- **Автообновление не запускается** — проверьте строку `sub-refresh.sh` в crontab, `enabled` в `state.json` и `panel.log`.
+
+## Структура репозитория
+
+```text
+HRENAVIGATOR/
+├── install.sh
+├── README.md
+├── .gitignore
+└── router/opt/etc/
+    ├── init.d/S99hrenvpn-xray
+    └── hrenvpn-xray/
+        ├── lib.sh
+        ├── ops.sh
+        ├── auto-select.sh
+        ├── watchdog.sh
+        ├── ip-sync.sh
+        ├── sub-refresh.sh
+        ├── ndm_auth.php
+        ├── vless_parse.awk
+        ├── panel.conf
+        ├── lighttpd.conf.in
+        ├── cgi-bin/api.sh
+        └── www/
+            ├── index.html
+            ├── app.js
+            └── style.css
+```
