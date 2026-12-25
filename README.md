@@ -48,7 +48,7 @@
 
 - Панель — отдельный экземпляр `lighttpd`, который слушает только LAN-адрес роутера (по умолчанию `192.168.3.1:8095`) и не затрагивает другие экземпляры lighttpd.
 - Статика лежит в `/opt/etc/hrenvpn-xray/www`, API — `/opt/etc/hrenvpn-xray/cgi-bin/api.sh`.
-- Xray-конфигурация XKeen находится в `/opt/etc/xray/configs`. Панель меняет только:
+- Xray-конфигурация XKeen находится в `/opt/etc/xray/configs`. `install.sh` при необходимости один раз добавляет в `03_inbounds.json` локальный SOCKS `127.0.0.1:1182` для watchdog (существующий inbound не трогает). Сама панель меняет только:
   - `04_outbounds.json` — outbounds `proxy`, `direct`, `block`;
   - `07_hx_auto.json` — дополнительный файл с `routing` / `burstObservatory` / `observatory` для авто-профилей (создаётся и удаляется панелью).
 - Перед применением конфигурация проверяется `xray run -test -confdir <tmp>`. При ошибке изменения откатываются; перед изменением создаётся резервная копия в `/opt/etc/hrenvpn-xray/backups/`.
@@ -67,7 +67,7 @@
 - Роутер Keenetic с установленным **Entware** в `/opt` и доступом по SSH под `root`.
 - **XKeen + Xray-core** — ставится первой командой ниже.
 - Свободный LAN-порт (по умолчанию `8095`); вход проверяется через веб-интерфейс Keenetic (NDMS `/auth`, по умолчанию `http://192.168.3.1/auth`).
-- В `03_inbounds.json` XKeen должны быть inbound на порту `1181` (redirect/dokodemo-door) и локальный SOCKS `127.0.0.1:1182` для health-check watchdog. Если порты отличаются, измените константы в `lib.sh` / `ops.sh` или переменную `HX_HEALTH_SOCKS_PORT`.
+- В `03_inbounds.json` XKeen должен быть inbound на порту `1181` (redirect/dokodemo-door); локальный SOCKS `127.0.0.1:1182` для health-check watchdog `install.sh` добавляет сам, если его нет (с резервной копией). Если порты отличаются, измените константы в `lib.sh` / `ops.sh` или переменную `HX_HEALTH_SOCKS_PORT`.
 
 Пакеты Entware (`jq`, `curl`, `ca-bundle`, `lighttpd`, `lighttpd-mod-cgi`, `lighttpd-mod-setenv`, `php8-cgi`, `php8-mod-curl`, `php8-mod-sodium`) `install.sh` доустанавливает сам, если их нет. Установка и обновление выполняются от `root`, потому что панель редактирует `/opt/etc/xray/configs` и управляет `S99xkeen`.
 
@@ -99,6 +99,7 @@ curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.
 - делает резервную копию существующих управляемых файлов в `/opt/etc/hrenvpn-xray/backups/install-<дата>-<время>/`;
 - **не перезаписывает** `state.json`, `backups/` и пользовательские данные; на чистой установке создаёт начальный `state.json` с правами `600`;
 - один раз сохраняет копию штатного `04_outbounds.json` в `backups/04_outbounds.pre-install.json`;
+- если в `03_inbounds.json` нет локального SOCKS `127.0.0.1:1182`, добавляет его для watchdog (с бэкапом `backups/03_inbounds.pre-health-socks.json`, проверкой `xray run -test` и перезапуском XKeen; существующий inbound не трогается);
 - добавляет в crontab `root` (без дублирования и без удаления других задач) строки для `ip-sync.sh`, `auto-select.sh`, `watchdog.sh`, `sub-refresh.sh`;
 - проверяет синтаксис lighttpd, shell-скриптов и PHP;
 - перезапускает только экземпляр панели `S99hrenvpn-xray`.
@@ -255,6 +256,12 @@ rm -f /opt/etc/init.d/S99hrenvpn-xray
 # Вернуть штатный outbounds и удалить авто-конфиг (до удаления каталога панели)
 cp /opt/etc/hrenvpn-xray/backups/04_outbounds.pre-install.json /opt/etc/xray/configs/04_outbounds.json
 rm -f /opt/etc/xray/configs/07_hx_auto.json
+
+# Если install.sh добавлял SOCKS 127.0.0.1:1182 для watchdog — вернуть исходный 03_inbounds.json
+if [ -f /opt/etc/hrenvpn-xray/backups/03_inbounds.pre-health-socks.json ]; then
+    cp /opt/etc/hrenvpn-xray/backups/03_inbounds.pre-health-socks.json /opt/etc/xray/configs/03_inbounds.json
+fi
+
 /opt/sbin/xray run -test -confdir /opt/etc/xray/configs
 /opt/etc/init.d/S99xkeen restart
 
