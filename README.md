@@ -64,88 +64,51 @@
 
 ## Требования
 
-1. Роутер Keenetic с установленным **Entware** в `/opt` и доступом по SSH под `root`.
-2. Установленный **XKeen** с Xray-core:
-   - `/opt/etc/init.d/S99xkeen` (поддерживает `start|stop|restart`);
-   - `/opt/sbin/xray`;
-   - `/opt/etc/xray/configs/04_outbounds.json`;
-   - в `03_inbounds.json` должны быть inbound на порту `1181` (redirect/dokodemo-door) и локальный SOCKS `127.0.0.1:1182` для health-check watchdog. Если порты отличаются, измените константы в `lib.sh` / `ops.sh` или переменную `HX_HEALTH_SOCKS_PORT`.
-3. Пакеты Entware:
+- Роутер Keenetic с установленным **Entware** в `/opt` и доступом по SSH под `root`.
+- **XKeen + Xray-core** — ставится первой командой ниже.
+- Свободный LAN-порт (по умолчанию `8095`); вход проверяется через веб-интерфейс Keenetic (NDMS `/auth`, по умолчанию `http://192.168.3.1/auth`).
+- В `03_inbounds.json` XKeen должны быть inbound на порту `1181` (redirect/dokodemo-door) и локальный SOCKS `127.0.0.1:1182` для health-check watchdog. Если порты отличаются, измените константы в `lib.sh` / `ops.sh` или переменную `HX_HEALTH_SOCKS_PORT`.
 
-```sh
-opkg update
-opkg install jq curl ca-bundle lighttpd lighttpd-mod-cgi lighttpd-mod-setenv \
-    php8 php8-cgi php8-mod-curl php8-mod-sodium
-# Если в вашем фиде mod_alias вынесен в отдельный пакет:
-opkg install lighttpd-mod-alias
-```
-
-Проверка PHP-расширений (нужны `curl` и `sodium`):
-
-```sh
-/opt/bin/php8-cgi -m | grep -E '^(curl|sodium)$'
-```
-
-4. Свободный LAN-порт (по умолчанию `8095`).
-5. Для работы входа в панель используется веб-интерфейс Keenetic (NDMS) по адресу `http://<LAN_IP>/auth`; по умолчанию `192.168.3.1`.
-
-> Установка выполняется от `root`, потому что панель редактирует конфигурацию Xray в `/opt/etc/xray/configs` и управляет `S99xkeen`.
+Пакеты Entware (`jq`, `curl`, `ca-bundle`, `lighttpd`, `lighttpd-mod-cgi`, `lighttpd-mod-setenv`, `php8-cgi`, `php8-mod-curl`, `php8-mod-sodium`) `install.sh` доустанавливает сам, если их нет. Установка и обновление выполняются от `root`, потому что панель редактирует `/opt/etc/xray/configs` и управляет `S99xkeen`.
 
 ## Установка
 
-### 1. Подготовка файлов на компьютере
+Подключитесь к роутеру по SSH под `root` и выполните две команды.
+
+### 1. Xray (XKeen)
 
 ```sh
-git clone https://github.com/Crasheer/HRENAVIGATOR.git
-cd HRENAVIGATOR
+opkg install tar && curl -fsSL https://raw.githubusercontent.com/Skrill0/XKeen/main/install.sh | sh
 ```
 
-При необходимости сразу измените LAN-адрес и порт панели в `router/opt/etc/hrenvpn-xray/panel.conf`:
+Это официальный установщик XKeen: скачивает `xkeen`, запускает `xkeen -i`, затем в меню выбирается установка XKeen + Xray (GeoIP/GeoSite — при необходимости). Если XKeen уже установлен, шаг можно пропустить.
+
+### 2. HRENAVIGATOR
 
 ```sh
-HX_LISTEN_IP=192.168.3.1
-HX_LISTEN_PORT=8095
-HX_PANEL_TITLE="hrenvpn × Keenetic"
+curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.sh | sh
 ```
 
-Соберите архив для загрузки на роутер:
+Одна команда — всё остальное делает `install.sh`:
 
-```sh
-tar -czf ../HRENAVIGATOR.tar.gz .
-scp -O -P <SSH_PORT> ../HRENAVIGATOR.tar.gz root@<ROUTER_IP>:/tmp/
-```
-
-Если в архиве нужен строгий POSIX-формат (например, для старых архиваторов): `tar --format=ustar -czf ../HRENAVIGATOR.tar.gz .`
-
-### 2. Установка на роутере
-
-```sh
-ssh -p <SSH_PORT> root@<ROUTER_IP>
-
-rm -rf /tmp/HRENAVIGATOR && mkdir -p /tmp/HRENAVIGATOR
-tar -xzf /tmp/HRENAVIGATOR.tar.gz -C /tmp/HRENAVIGATOR
-cd /tmp/HRENAVIGATOR
-sh install.sh
-```
-
-`install.sh`:
-
-- проверяет наличие XKeen/Xray, lighttpd, jq, curl, PHP CGI и расширений `curl`/`sodium`;
+- скачивает актуальные исходники репозитория во временный каталог (локальный архив и клонирование не нужны);
+- проверяет наличие XKeen/Xray и доустанавливает недостающие пакеты Entware через `opkg`;
 - создаёт или сохраняет `/opt/etc/hrenvpn-xray/panel.conf`;
 - копирует скрипты, API, UI, init-скрипт `S99hrenvpn-xray` и генерирует `lighttpd.conf` из `lighttpd.conf.in`;
 - подставляет LAN-адрес из `panel.conf` в `HX_NDM_AUTH_URL` (`lib.sh`), чтобы вход работал при нестандартном LAN-адресе;
 - делает резервную копию существующих управляемых файлов в `/opt/etc/hrenvpn-xray/backups/install-<дата>-<время>/`;
-- **не перезаписывает** `state.json`, `backups/` и пользовательские данные; для новой установки создаёт начальный `state.json` с правами `600`;
+- **не перезаписывает** `state.json`, `backups/` и пользовательские данные; на чистой установке создаёт начальный `state.json` с правами `600`;
 - один раз сохраняет копию штатного `04_outbounds.json` в `backups/04_outbounds.pre-install.json`;
 - добавляет в crontab `root` (без дублирования и без удаления других задач) строки для `ip-sync.sh`, `auto-select.sh`, `watchdog.sh`, `sub-refresh.sh`;
 - проверяет синтаксис lighttpd, shell-скриптов и PHP;
 - перезапускает только экземпляр панели `S99hrenvpn-xray`.
 
-### 3. Проверка после установки
+Если репозиторий уже скопирован на роутер, вместо одной команды можно выполнить `sh install.sh` из его корня.
+
+### Проверка после установки
 
 ```sh
 /opt/etc/init.d/S99hrenvpn-xray status
-netstat -tuln | grep ':8095 '
 ```
 
 Откройте в браузере из локальной сети:
@@ -154,11 +117,17 @@ netstat -tuln | grep ':8095 '
 http://<LAN_IP>:8095/
 ```
 
-Войдите с логином и паролем веб-интерфейса Keenetic. Панель проверит их через NDMS `/auth`; логин и пароль не сохраняются в панели.
+По умолчанию это `http://192.168.3.1:8095/`. Войдите с логином и паролем веб-интерфейса Keenetic — панель проверит их через NDMS `/auth` и не сохраняет.
 
 ### Обновление
 
-Повторите установку из свежего архива (`sh install.sh`). Существующие `state.json`, `panel.conf` и `backups/` сохраняются; в `backups/install-*` создаётся резервная копия заменяемых файлов.
+Повторите вторую команду:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.sh | sh
+```
+
+Существующие `state.json`, `panel.conf` и `backups/` сохраняются; в `backups/install-*` создаётся резервная копия заменяемых файлов.
 
 ## Настройка
 
@@ -172,7 +141,7 @@ HX_LISTEN_PORT=8095        # порт панели
 HX_PANEL_TITLE="hrenvpn × Keenetic"
 ```
 
-После изменения `panel.conf` перезапустите установку (`sh install.sh`) или вручную перегенерируйте `lighttpd.conf` и перезапустите `S99hrenvpn-xray`. `install.sh` также обновляет `HX_NDM_AUTH_URL` в `lib.sh` под выбранный `HX_LISTEN_IP`.
+После изменения `panel.conf` повторите вторую команду установки (`curl -fsSL .../install.sh | sh`) или вручную перегенерируйте `lighttpd.conf` и перезапустите `S99hrenvpn-xray`. `install.sh` также обновляет `HX_NDM_AUTH_URL` в `lib.sh` под выбранный `HX_LISTEN_IP`.
 
 ### Основные параметры `lib.sh`
 
