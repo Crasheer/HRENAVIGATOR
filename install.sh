@@ -98,6 +98,12 @@ install_packages() { # $1 = space-separated Entware package names (empty = nothi
     opkg install $1 || die "opkg install failed:$1"
 }
 
+php_cgi() { # run PHP-CGI without inherited lighttpd CGI request variables
+    _pce="/opt/bin/env"
+    [ -x "$_pce" ] || _pce="env"
+    "$_pce" -i PATH="/opt/bin:/opt/sbin:/usr/bin:/bin:/usr/sbin:/sbin" "$PHP_CGI" "$@"
+}
+
 ensure_dependencies() {
     [ -d /opt/etc ] || die "Entware (/opt) not found: install Entware on the router first"
     _need=""
@@ -108,13 +114,13 @@ ensure_dependencies() {
     install_packages "$_need"
 
     [ -x "$PHP_CGI" ] || die "PHP CGI not found: $PHP_CGI (opkg install php8-cgi php8-mod-curl php8-mod-sodium)"
-    _mods=$("$PHP_CGI" -m 2>/dev/null)
+    _mods=$(php_cgi -m 2>/dev/null)
     _need_php=""
     printf '%s\n' "$_mods" | grep -q '^curl$' || _need_php="$_need_php php8-mod-curl"
     printf '%s\n' "$_mods" | grep -q '^sodium$' || _need_php="$_need_php php8-mod-sodium"
     if [ -n "$_need_php" ]; then
         install_packages "$_need_php"
-        _mods=$("$PHP_CGI" -m 2>/dev/null)
+        _mods=$(php_cgi -m 2>/dev/null)
     fi
     printf '%s\n' "$_mods" | grep -q '^curl$' \
         || die "PHP curl extension missing (opkg install php8-mod-curl)"
@@ -355,7 +361,7 @@ for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh upda
 done
 sh -n "$DEST/cgi-bin/api.sh" || die "syntax error in api.sh"
 sh -n "$INIT_DST" || die "syntax error in init script"
-"$PHP_CGI" -l "$DEST/ndm_auth.php" >/dev/null 2>&1 || die "syntax error in ndm_auth.php"
+php_cgi -l "$DEST/ndm_auth.php" >/dev/null 2>&1 || die "syntax error in ndm_auth.php"
 
 # (Re)start only the dedicated panel instance; other lighttpd instances are untouched.
 mkdir -p "$RUN_DIR" "$LOGDIR"

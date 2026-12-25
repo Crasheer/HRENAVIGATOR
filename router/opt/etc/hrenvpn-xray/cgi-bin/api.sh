@@ -202,7 +202,7 @@ case "$ROUTE" in
         if ! hx_app_update_lock_acquire manual; then
             hx_fail "409 Conflict" "Обновление уже выполняется"; exit 0
         fi
-        ( HX_UPDATE_LOCK_HELD=1 /opt/etc/hrenvpn-xray/update.sh install >/dev/null 2>&1 & )
+        ( /opt/bin/env -i PATH="/opt/bin:/opt/sbin:/usr/bin:/bin:/usr/sbin:/sbin" HOME=/root HX_UPDATE_LOCK_HELD=1 /opt/etc/hrenvpn-xray/update.sh install >/dev/null 2>&1 & )
         hx_log "app update requested by $HX_SESSION_USER"
         _au=$(hx_app_update_json)
         hx_ok "$(jq -cn --argjson upd "$_au" '{ok:true, started:true, app_update:$upd}')"
@@ -244,7 +244,7 @@ case "$ROUTE" in
         hx_unlock
         hx_log "app update settings enabled=$newen interval=$newiv"
         if [ "$newen" = "true" ]; then
-            ( /opt/etc/hrenvpn-xray/update.sh auto >/dev/null 2>&1 & )
+            ( /opt/bin/env -i PATH="/opt/bin:/opt/sbin:/usr/bin:/bin:/usr/sbin:/sbin" HOME=/root /opt/etc/hrenvpn-xray/update.sh auto >/dev/null 2>&1 & )
         fi
         _au=$(hx_app_update_json)
         hx_ok "$(jq -cn --argjson upd "$_au" '{ok:true, app_update:$upd}')"

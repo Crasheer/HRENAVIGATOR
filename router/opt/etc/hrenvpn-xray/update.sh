@@ -12,6 +12,11 @@ case "$MODE" in
     *) echo "Usage: $0 [check|auto|install]" >&2; exit 2 ;;
 esac
 
+# Drop inherited CGI request variables (they can change PHP-CGI behavior).
+unset GATEWAY_INTERFACE SCRIPT_FILENAME PATH_INFO REQUEST_METHOD REQUEST_URI QUERY_STRING \
+    CONTENT_TYPE CONTENT_LENGTH REDIRECT_STATUS SERVER_SOFTWARE SERVER_PROTOCOL SERVER_PORT \
+    REMOTE_ADDR HTTP_COOKIE HTTP_HOST HTTP_ORIGIN 2>/dev/null || true
+
 . /opt/etc/hrenvpn-xray/lib.sh
 . /opt/etc/hrenvpn-xray/ops.sh
 
