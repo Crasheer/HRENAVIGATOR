@@ -51,7 +51,7 @@ hx_route() {
 ROUTE=$(hx_route)
 METHOD="${REQUEST_METHOD:-GET}"
 ORIGIN="${HTTP_ORIGIN:-}"
-HOST="${HTTP_HOST:-192.168.3.1:8095}"
+HOST="${HTTP_HOST:-192.168.1.1:8095}"
 
 # Same-origin check for browser requests.
 if [ -n "$ORIGIN" ]; then
