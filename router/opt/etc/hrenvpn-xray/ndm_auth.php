@@ -1,7 +1,7 @@
 <?php
 // hrenvpn-xray: verify router web-panel credentials against NDMS /auth.
 //
-// Reads {"login":"...","password":"...","url":"http://192.168.3.1/auth"}
+// Reads {"login":"...","password":"...","url":"http://192.168.1.1/auth"}
 // from stdin and prints one JSON line. Exit codes:
 //   0 = credentials accepted
 //   1 = credentials rejected
@@ -303,7 +303,7 @@ try {
     $login = isset($req['login']) && is_string($req['login']) ? $req['login'] : '';
     $pass = isset($req['password']) && is_string($req['password']) ? $req['password'] : '';
     $url = isset($req['url']) && is_string($req['url']) && $req['url'] !== ''
-        ? $req['url'] : 'http://192.168.3.1/auth';
+        ? $req['url'] : 'http://192.168.1.1/auth';
     if ($login === '' || $pass === '' || strlen($login) > 128 || strlen($pass) > 256) {
         hx_out(1, 'rejected');
     }
