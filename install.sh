@@ -1,11 +1,9 @@
 #!/bin/sh
 # HRENAVIGATOR installer for Keenetic routers with Entware and XKeen.
-# Run as root from the repository root: sh install.sh
+# One-liner (SSH as root):
+#   curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.sh | sh
+# Or from a local checkout: sh install.sh
 set -u
-
-SRC=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
-PKG="$SRC/router/opt/etc/hrenvpn-xray"
-INIT_SRC="$SRC/router/opt/etc/init.d/S99hrenvpn-xray"
 
 DEST="/opt/etc/hrenvpn-xray"
 INIT_DST="/opt/etc/init.d/S99hrenvpn-xray"
@@ -22,7 +20,106 @@ CRON_DIR="/opt/var/spool/cron/crontabs"
 CRON_FILE="$CRON_DIR/root"
 
 say() { printf '%s\n' "$*"; }
+warn() { printf 'WARN: %s\n' "$*" >&2; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+
+HX_TMP_SRC=""
+HX_BACKUP_READY=0
+rollback_on_error() {
+    rc=$?
+    if [ -n "$HX_TMP_SRC" ] && [ -d "$HX_TMP_SRC" ]; then
+        rm -rf "$HX_TMP_SRC" 2>/dev/null || true
+    fi
+    if [ "$rc" != "0" ] && [ "$HX_BACKUP_READY" = "1" ]; then
+        printf 'Install failed. Code backup (if any): %s\n' "${BACKUP_DIR:-none}" >&2
+    fi
+    exit "$rc"
+}
+trap rollback_on_error EXIT INT TERM
+
+find_local_repo() { # $1 = candidate directory, prints repository root
+    _cand="$1"
+    [ -n "$_cand" ] \
+        && [ -f "$_cand/router/opt/etc/hrenvpn-xray/lib.sh" ] \
+        && [ -f "$_cand/router/opt/etc/init.d/S99hrenvpn-xray" ] || return 1
+    printf '%s' "$_cand"
+}
+# Resolve the repository root: local checkout, HX_REPO_SRC override, or
+# download the main snapshot when the installer is piped via `curl ... | sh`.
+resolve_source() {
+    _find=""
+    if [ -n "${HX_REPO_SRC:-}" ] && _find=$(find_local_repo "$HX_REPO_SRC"); then
+        SRC="$_find"; return 0
+    fi
+    _selfdir=""
+    if [ -n "${0:-}" ] && [ -f "$0" ]; then
+        _selfdir=$(CDPATH= cd -- "$(dirname "$0")" 2>/dev/null && pwd) || _selfdir=""
+    fi
+    if [ -n "$_selfdir" ] && _find=$(find_local_repo "$_selfdir"); then
+        SRC="$_find"; return 0
+    fi
+    if _find=$(find_local_repo "$(pwd)"); then
+        SRC="$_find"; return 0
+    fi
+
+    _url="${HX_REPO_TARBALL:-https://github.com/Crasheer/HRENAVIGATOR/archive/refs/heads/main.tar.gz}"
+    say "-- Downloading HRENAVIGATOR sources..."
+    HX_TMP_SRC="/tmp/hrenvpn-install.$$"
+    rm -rf "$HX_TMP_SRC" 2>/dev/null || true
+    mkdir -p "$HX_TMP_SRC" || die "cannot create temp directory $HX_TMP_SRC"
+    _tgz="$HX_TMP_SRC/repo.tar.gz"
+    _got=0
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --connect-timeout 15 --max-time 180 "$_url" -o "$_tgz" && _got=1
+    fi
+    if [ "$_got" != "1" ] && command -v wget >/dev/null 2>&1; then
+        wget -q -T 20 -O "$_tgz" "$_url" && _got=1
+    fi
+    [ "$_got" = "1" ] || die "cannot download $_url (install curl: opkg install curl ca-bundle)"
+    tar -xzf "$_tgz" -C "$HX_TMP_SRC" >/dev/null 2>&1 || die "cannot extract repository archive"
+    rm -f "$_tgz"
+    _find=""
+    for _d in "$HX_TMP_SRC"/HRENAVIGATOR-*; do
+        [ -d "$_d" ] || continue
+        _find=$(find_local_repo "$_d") && break
+        _find=""
+    done
+    [ -n "$_find" ] || die "downloaded archive does not contain HRENAVIGATOR files"
+    SRC="$_find"
+}
+
+install_packages() { # $1 = space-separated Entware package names (empty = nothing to do)
+    [ -n "${1:-}" ] || return 0
+    command -v opkg >/dev/null 2>&1 || die "opkg not found: install Entware on the router first"
+    say "-- Installing Entware packages:$1"
+    opkg update >/dev/null 2>&1 || warn "opkg update reported errors, continuing"
+    # shellcheck disable=SC2086
+    opkg install $1 || die "opkg install failed:$1"
+}
+
+ensure_dependencies() {
+    [ -d /opt/etc ] || die "Entware (/opt) not found: install Entware on the router first"
+    _need=""
+    [ -x "$LIGHTTPD" ] || _need="$_need lighttpd lighttpd-mod-cgi lighttpd-mod-setenv"
+    [ -x "$JQ" ] || _need="$_need jq"
+    [ -x "$CURL" ] || _need="$_need curl ca-bundle"
+    [ -x "$PHP_CGI" ] || _need="$_need php8-cgi php8-mod-curl"
+    install_packages "$_need"
+
+    [ -x "$PHP_CGI" ] || die "PHP CGI not found: $PHP_CGI (opkg install php8-cgi php8-mod-curl php8-mod-sodium)"
+    _mods=$("$PHP_CGI" -m 2>/dev/null)
+    _need_php=""
+    printf '%s\n' "$_mods" | grep -q '^curl$' || _need_php="$_need_php php8-mod-curl"
+    printf '%s\n' "$_mods" | grep -q '^sodium$' || _need_php="$_need_php php8-mod-sodium"
+    if [ -n "$_need_php" ]; then
+        install_packages "$_need_php"
+        _mods=$("$PHP_CGI" -m 2>/dev/null)
+    fi
+    printf '%s\n' "$_mods" | grep -q '^curl$' \
+        || die "PHP curl extension missing (opkg install php8-mod-curl)"
+    printf '%s\n' "$_mods" | grep -q '^sodium$' \
+        || die "PHP sodium extension missing (opkg install php8-mod-sodium or libsodium/php8-mod-sodium)"
+}
 
 validate_ipv4() {
     _vip="$1"
@@ -43,17 +140,11 @@ validate_ipv4() {
     return 0
 }
 
-backup_ready=0
-rollback_on_error() {
-    rc=$?
-    if [ "$rc" != "0" ] && [ "$backup_ready" = "1" ]; then
-        printf 'Install failed. Code backup (if any): %s\n' "${BACKUP_DIR:-none}" >&2
-    fi
-    exit "$rc"
-}
-trap rollback_on_error EXIT
+[ "$(id -u 2>/dev/null)" = "0" ] || die "run this script as root (SSH into the router as root)"
 
-[ "$(id -u 2>/dev/null)" = "0" ] || die "run this script as root"
+resolve_source
+PKG="$SRC/router/opt/etc/hrenvpn-xray"
+INIT_SRC="$SRC/router/opt/etc/init.d/S99hrenvpn-xray"
 
 for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh \
          ndm_auth.php vless_parse.awk panel.conf lighttpd.conf.in; do
@@ -65,19 +156,13 @@ for f in index.html app.js style.css; do
 done
 [ -f "$INIT_SRC" ] || die "missing package file: router/opt/etc/init.d/S99hrenvpn-xray"
 
+# XKeen + Xray must already be installed (step 1 in README).
 [ -d "$XRAY_CFG" ] && [ -f "$XRAY_CFG/04_outbounds.json" ] \
-    || die "Xray config not found: $XRAY_CFG/04_outbounds.json (install XKeen/Xray first)"
-[ -x "$XRAY_BIN" ] || die "Xray binary not found: $XRAY_BIN (install XKeen/Xray first)"
-[ -x "$XKEEN_INIT" ] || die "XKeen init script not found: $XKEEN_INIT"
-[ -x "$LIGHTTPD" ] || die "lighttpd not found: $LIGHTTPD (opkg install lighttpd lighttpd-mod-cgi lighttpd-mod-setenv)"
-[ -x "$JQ" ] || die "jq not found: $JQ (opkg install jq)"
-[ -x "$CURL" ] || die "curl not found: $CURL (opkg install curl ca-bundle)"
-[ -x "$PHP_CGI" ] || die "PHP CGI not found: $PHP_CGI (opkg install php8-cgi php8-mod-curl)"
-php_mods=$("$PHP_CGI" -m 2>/dev/null)
-printf '%s\n' "$php_mods" | grep -q '^curl$' \
-    || die "PHP curl extension missing (opkg install php8-mod-curl)"
-printf '%s\n' "$php_mods" | grep -q '^sodium$' \
-    || die "PHP sodium extension missing (opkg install php8-mod-sodium or libsodium/php8-mod-sodium)"
+    || die "XKeen/Xray not found: $XRAY_CFG/04_outbounds.json (install XKeen first, see README)"
+[ -x "$XRAY_BIN" ] || die "Xray binary not found: $XRAY_BIN (install XKeen first, see README)"
+[ -x "$XKEEN_INIT" ] || die "XKeen init script not found: $XKEEN_INIT (install XKeen first, see README)"
+
+ensure_dependencies
 
 say "== HRENAVIGATOR install =="
 say "Source:  $SRC"
@@ -119,7 +204,7 @@ done
 [ -f "$INIT_DST" ] && cp -p "$INIT_DST" "$BACKUP_DIR/S99hrenvpn-xray" 2>/dev/null || true
 [ -f "$CRON_FILE" ] && cp -p "$CRON_FILE" "$BACKUP_DIR/crontab-root.before" 2>/dev/null || true
 [ -f "$DEST/backups/04_outbounds.pre-install.json" ] && cp -p "$DEST/backups/04_outbounds.pre-install.json" "$BACKUP_DIR/04_outbounds.pre-install.json" 2>/dev/null || true
-backup_ready=1
+HX_BACKUP_READY=1
 say "-- Backup: $BACKUP_DIR"
 
 install_file() { # $1 source, $2 target, $3 mode
