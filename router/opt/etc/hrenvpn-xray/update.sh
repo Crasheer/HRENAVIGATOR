@@ -45,6 +45,7 @@ upd_state_result() { # $1 status $2 error $3 from $4 to $5 trigger
         fi
         hx_unlock
     fi
+    trap cleanup EXIT INT TERM
     [ "$_saved" = "1" ] || upd_log "cannot save update state status=$_rs"
 }
 
@@ -122,7 +123,10 @@ case "$MODE" in
             exit 0
         fi
         UPD_LOCK=1
-        if hx_app_update_check; then
+        hx_app_update_check; _crc=$?
+        # hx_lock inside the check replaces the EXIT trap with hx_unlock; restore our cleanup.
+        trap cleanup EXIT INT TERM
+        if [ "$_crc" = "0" ]; then
             upd_log "check ok local=$(hx_app_version) remote=$(jq -r '.app_update.remote_version // ""' "$HX_STATE" 2>/dev/null) available=$(jq -r '.app_update.available // false' "$HX_STATE" 2>/dev/null)"
             exit 0
         fi
@@ -136,7 +140,9 @@ case "$MODE" in
         fi
         UPD_LOCK=1
         hx_app_update_due || exit 0
-        if ! hx_app_update_check; then
+        hx_app_update_check; _crc=$?
+        trap cleanup EXIT INT TERM
+        if [ "$_crc" != "0" ]; then
             upd_log "auto check failed: ${APP_UPDATE_ERR:-unknown}"
             exit 0
         fi
