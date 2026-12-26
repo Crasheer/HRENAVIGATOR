@@ -66,7 +66,7 @@
   - `watchdog.sh` — проверка доступности туннеля (цикл с интервалом 30 секунд, запускается из cron как singleton);
   - `sub-refresh.sh` — автообновление подписок по расписанию (проверка каждую минуту, фактическое обновление — когда наступил срок или запрошен запуск);
   - `keendns-sync.sh` — автоисправление KeenDNS-прокси: если опубликованный сервис (`ip http proxy`) указывает upstream на loopback (`127.0.0.1:<порт панели>`), он переписывается на `HX_LISTEN_IP:<порт панели>` и конфигурация сохраняется (иначе KeenDNS отдаёт `502 Bad Gateway`);
-  - `proxy0-setup.sh` — автосоздание/настройка нативного подключения `Proxy0` (`Xray`, SOCKS5 `127.0.0.1:1182`, приоритет `65501`), установка недостающего NDMS-компонента `proxy` (одна перезагрузка), статические bypass-маршруты для KeenDNS/NDNS и WireGuard endpoints через WAN, привязка outbounds Xray к WAN и восстановление IPv4-слоя `Proxy0` после сбоя (см. раздел «Нативное подключение Proxy0 (Xray)»);
+  - `proxy0-setup.sh` — автосоздание/настройка нативного подключения `Proxy0` (`Xray`, SOCKS5 `127.0.0.1:1182`, приоритет `65501`), установка недостающего NDMS-компонента `proxy` (одна перезагрузка), статические bypass-маршруты для KeenDNS/NDNS и WireGuard endpoints через WAN, исключения WireGuard-подсетей из XKeen (`ip_exclude.lst`), привязка outbounds Xray к WAN и восстановление IPv4-слоя `Proxy0` после сбоя (см. раздел «Нативное подключение Proxy0 (Xray)»);
   - `update.sh auto` — автообновление панели (cron каждые 10 минут; проверяет срок по `.app_update.interval`, сверяет `VERSION` с GitHub и при наличии новой версии устанавливает её).
 - Ручное и автоматическое обновление подписок используют общий lock `/tmp/hrenvpn-xray/sub-refresh.lock`; при занятом lock ручной API возвращает `409 Conflict`.
 - Самообновление использует отдельный lock `/tmp/hrenvpn-xray/app-update.lock` (устаревает через 900 секунд); ручной `update/run` и `update/check` при занятом lock возвращают `409 Conflict`.
@@ -230,7 +230,8 @@ interface Proxy0
 2. Определяет WAN-интерфейс NDMS и соответствующий ему Linux netdev (например, `GigabitEthernet1` / `eth3`) и сохраняет его в `/opt/etc/hrenvpn-xray/proxy0.uplink`.
 3. До включения `Proxy0` добавляет статические host-маршруты через WAN для KeenDNS/NDNS cloud peers (`31.135.14.238`, `178.250.154.58`, `95.213.212.50`, `185.162.93.70`, `87.228.71.67`, `5.35.2.42`, а также актуальных `target-remote` из `/rci/show/ndns`) и endpoints всех интерфейсов `Wireguard*`. Это сохраняет доступ к KeenDNS и управляющим VPN-туннелям, когда `Proxy0` становится маршрутом по умолчанию.
 4. Проверяет `.uplink_iface` в `state.json`: пустое или несуществующее имя netdev (например, `eth4`) заменяется на фактический WAN netdev; панель использует его для `sockopt.interface` в outbounds Xray. Уже сформированные outbounds в `04_outbounds.json` также привязываются к WAN netdev, чтобы собственные соединения Xray не зацикливались через `Proxy0` (с резервной копией `backups/04_outbounds.pre-proxy0.json`, проверкой `xray run -test` и перезапуском XKeen при изменении).
-5. Создаёт и идемпотентно настраивает `Proxy0` только при необходимости, включает его и сохраняет конфигурацию (`system configuration save`). Если `Proxy0` link-up, но IPv4-слой остался `disabled` (известная ошибка NDMS 5.2), скрипт перезапускает интерфейс с удалением зависшего `172.20.12.1/32` с туннельного netdev.
+5. Добавляет в `/opt/etc/xkeen/ip_exclude.lst` публичные адреса WireGuard-интерфейсов и их туннельные `/24` (например, `11.8.1.7/32`, `11.8.1.0/24`) и перезапускает XKeen, если список изменился (начиная с версии `1.0.3`). Без этого XKeen Redirect перехватывает входящие подключения к роутеру по публичному адресу WireGuard (`11.8.1.7`) в цепочке `nat xkeen` и управляющий доступ через туннель пропадает.
+6. Создаёт и идемпотентно настраивает `Proxy0` только при необходимости, включает его и сохраняет конфигурацию (`system configuration save`). Если `Proxy0` link-up, но IPv4-слой остался `disabled` (известная ошибка NDMS 5.2), скрипт перезапускает интерфейс с удалением зависшего `172.20.12.1/32` с туннельного netdev.
 
 Проверить состояние:
 
@@ -239,6 +240,7 @@ ndmc -c "show interface Proxy0"
 ndmc -c "show interface Proxy0 stat"
 ndmc -c "show running-config" | grep -A8 '^interface Proxy0'
 cat /opt/etc/hrenvpn-xray/proxy0.uplink
+grep -v '^#' /opt/etc/xkeen/ip_exclude.lst
 tail -n 50 /opt/var/log/hrenvpn-xray/panel.log
 ```
 
@@ -469,7 +471,7 @@ crontab -l 2>/dev/null || cat /opt/var/spool/cron/crontabs/root
 - **Автообновление панели не запускается** — проверьте строку `update.sh auto` в crontab, `enabled` в `.app_update` и записи `app-update` в `panel.log`.
 - **График показывает `Uplink / eth3` вместо `Xray / Proxy0`** — интерфейс `Proxy0` ещё не создан или не поднят. Проверьте `tail -n 50 /opt/var/log/hrenvpn-xray/panel.log`, `crontab -l`, `ndmc -c "show interface Proxy0"` и `cat /opt/etc/hrenvpn-xray/proxy0.uplink`. Запустите `/opt/etc/hrenvpn-xray/proxy0-setup.sh` вручную. Если в `/rci/show/version` нет компонента `proxy`, скрипт сам поставит его и перезагрузит роутер один раз; после загрузки настройка завершится автоматически.
 - **`unsupported interface type: "Proxy"` при создании `Proxy0`** — в прошивке не установлен NDMS-компонент `proxy`. Установите его через `ndmc -c "components install proxy"` и `ndmc -c "components commit"` (роутер перезагрузится) либо дождитесь, пока это сделает `proxy0-setup.sh`.
-- **После включения `Proxy0` пропал KeenDNS / управляющий WireGuard** — проверьте, что добавлены bypass-маршруты через WAN для NDNS cloud peers и endpoints `Wireguard*` (`ndmc -c "show running-config" | grep -E '^ip route|endpoint'`), а outbounds Xray привязаны к существующему WAN netdev (`sockopt.interface`). `Proxy0` имеет приоритет `65501` и становится маршрутом по умолчанию.
+- **После включения `Proxy0` пропал KeenDNS / управляющий WireGuard** — проверьте, что добавлены bypass-маршруты через WAN для NDNS cloud peers и endpoints `Wireguard*` (`ndmc -c "show running-config" | grep -E '^ip route|endpoint'`), а outbounds Xray привязаны к существующему WAN netdev (`sockopt.interface`). `Proxy0` имеет приоритет `65501` и становится маршрутом по умолчанию. Если пропал доступ именно по IP WireGuard-интерфейса (например, `11.8.1.7`), проверьте `/opt/etc/xkeen/ip_exclude.lst`: публичный адрес туннеля и его подсеть должны быть в списке исключений XKeen; `proxy0-setup.sh` добавляет их сам и перезапускает XKeen.
 - **`Proxy0` есть, но IPv4-слой `disabled` (NDMS 5.2)** — запустите `/opt/etc/hrenvpn-xray/proxy0-setup.sh` (сам выполнит down/up с удалением `172.20.12.1/32` с туннельного netdev) или повторите вручную: `interface Proxy0 down`, `ip addr del 172.20.12.1/32 dev <tunnel-netdev>`, `interface Proxy0 up`.
 
 ## Структура репозитория

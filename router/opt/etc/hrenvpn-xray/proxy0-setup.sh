@@ -34,9 +34,12 @@ PX_READY_MARK="$HX_DIR/proxy0.ready"
 PX_COMP_ATTEMPT="$HX_DIR/proxy0.component.attempt"
 PX_WARN_TS="$HX_DIR/proxy0.warn.ts"
 PX_BOUNCE_TS="$HX_DIR/proxy0.bounce.ts"
+PX_XKEEN_EXCLUDE="/opt/etc/xkeen/ip_exclude.lst"
 PX_RCI="http://localhost:79/rci"
 PX_NDNS_PEERS="31.135.14.238 178.250.154.58 95.213.212.50 185.162.93.70 87.228.71.67 5.35.2.42"
 PX_COMPONENT_BACKOFF=21600
+_px_excl_changed=0
+_px_xkeen_restarted=0
 
 NDMC="/bin/ndmc"
 [ -x "$NDMC" ] || NDMC=$(command -v ndmc 2>/dev/null || true)
@@ -77,6 +80,77 @@ px_is_ipv4() {
         [ "${#_o}" -le 3 ] && [ "$_o" -le 255 ] || return 1
     done
     return 0
+}
+
+px_is_private_ipv4() { # rc 0 for ranges XKeen already excludes from redirect
+    px_is_ipv4 "${1:-}" || return 0
+    _oldifs=$IFS
+    IFS=.
+    # shellcheck disable=SC2086
+    set -- $1
+    IFS=$_oldifs
+    case "$1" in
+        0|10|127) return 0 ;;
+        100) [ "$2" -ge 64 ] && [ "$2" -le 127 ] && return 0 ;;
+        169) [ "$2" -eq 254 ] && return 0 ;;
+        172) [ "$2" -ge 16 ] && [ "$2" -le 31 ] && return 0 ;;
+        192) [ "$2" -eq 168 ] && return 0 ;;
+    esac
+    [ "$1" -ge 224 ] && return 0
+    return 1
+}
+
+px_restart_xkeen() {
+    [ -x "$HX_XKEEN_INIT" ] || return 0
+    "$HX_XKEEN_INIT" restart >/dev/null 2>&1 || true
+    _i=0
+    while [ "$_i" -lt 12 ]; do
+        pidof xray >/dev/null 2>&1 && break
+        sleep 1
+        _i=$((_i + 1))
+    done
+    if ! pidof xray >/dev/null 2>&1; then
+        px_issue "Xray did not restart; Proxy0 setup deferred"
+        return 1
+    fi
+    _px_xkeen_restarted=1
+    return 0
+}
+
+px_add_exclude() { # $1 = IPv4 CIDR to exclude from XKeen Redirect
+    _cidr="$1"
+    grep -Fxq "$_cidr" "$PX_XKEEN_EXCLUDE" 2>/dev/null && return 0
+    if [ -s "$PX_XKEEN_EXCLUDE" ] && [ -n "$(tail -c 1 "$PX_XKEEN_EXCLUDE" 2>/dev/null)" ]; then
+        printf '\n' >> "$PX_XKEEN_EXCLUDE" 2>/dev/null || return 0
+    fi
+    printf '%s\n' "$_cidr" >> "$PX_XKEEN_EXCLUDE" 2>/dev/null || return 0
+    _px_excl_changed=1
+    px_say "XKeen exclude: $_cidr"
+}
+
+# XKeen Redirect intercepts every TCP packet in nat PREROUTING except private
+# ranges and the WAN address. A WireGuard tunnel address in public IP space
+# (for example 11.8.1.7/32) would be redirected to Xray too, cutting off
+# management access to the router over that tunnel. Exclude all non-private
+# WireGuard addresses and their /24 tunnel subnet.
+px_sync_xkeen_excludes() {
+    [ -d /opt/etc/xkeen ] || return 0
+    if [ ! -f "$PX_XKEEN_EXCLUDE" ]; then
+        : > "$PX_XKEEN_EXCLUDE" 2>/dev/null || return 0
+        chmod 644 "$PX_XKEEN_EXCLUDE" 2>/dev/null || true
+    fi
+    _wg_ips=$(printf '%s' "$_ifs" | jq -r 'to_entries[]? | select((.value.type // "") == "Wireguard") | (.value.address // "")' 2>/dev/null)
+    for _wip in $_wg_ips; do
+        px_is_ipv4 "$_wip" || continue
+        px_is_private_ipv4 "$_wip" && continue
+        px_add_exclude "$_wip/32"
+        _oldifs=$IFS
+        IFS=.
+        # shellcheck disable=SC2086
+        set -- $_wip
+        IFS=$_oldifs
+        px_add_exclude "$1.$2.$3.0/24"
+    done
 }
 
 # Serialize with cron/install runs. A stale lock is dropped after 5 min.
@@ -314,24 +388,20 @@ px_bind_outbounds() {
         px_issue "cannot install updated outbounds"
         return 1
     fi
-    if [ -x "$HX_XKEEN_INIT" ]; then
-        "$HX_XKEEN_INIT" restart >/dev/null 2>&1 || true
-        _i=0
-        while [ "$_i" -lt 12 ]; do
-            pidof xray >/dev/null 2>&1 && break
-            sleep 1
-            _i=$((_i + 1))
-        done
-        if ! pidof xray >/dev/null 2>&1; then
-            px_issue "Xray did not restart after outbound update; Proxy0 setup deferred"
-            return 1
-        fi
+    if ! px_restart_xkeen; then
+        return 1
     fi
     px_say "Xray outbounds bound to netdev $_netdev"
     return 0
 }
 
+# Write XKeen excludes first: the outbounds restart below will load them too.
+px_sync_xkeen_excludes
 px_bind_outbounds || exit 0
+if [ "$_px_excl_changed" = "1" ] && [ "$_px_xkeen_restarted" != "1" ]; then
+    px_restart_xkeen || exit 0
+    px_say "XKeen firewall reloaded with WireGuard excludes"
+fi
 
 # ---------------------------------------------------------------- bypass routes
 _targets=" "
