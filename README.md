@@ -31,7 +31,7 @@
   - проверка доступности туннеля через локальный SOCKS Xray (работает при включённом автовыборе);
   - после сбоя инициирует внеочередной failover-тест для выбора рабочего сервера (с cooldown и без исключённых серверов).
 - **Управление XKeen**
-  - запуск / остановка / перезапуск штатного `S99xkeen`, проверка соединения через активный сервер.
+  - запуск / остановка / перезапуск штатного init XKeen (`S24xray` в современных версиях, `S99xkeen` в старых и лёгкой сборке), проверка соединения через активный сервер.
 - **Обновление панели**
   - версия панели хранится в `VERSION` и показывается в футере и карточке «Обновление панели»;
   - проверка наличия новой версии по `VERSION` из GitHub-репозитория `Crasheer/HRENAVIGATOR`;
@@ -79,12 +79,12 @@
 ## Требования
 
 - Роутер Keenetic с установленным **Entware** в `/opt` и доступом по SSH под `root`.
-- **XKeen + Xray-core** — ставится первой командой ниже.
+- **XKeen + Xray-core** — ставится первой командой ниже. Современный XKeen создаёт init `/opt/etc/init.d/S24xray`, старые версии и лёгкая сборка — `/opt/etc/init.d/S99xkeen`; панель поддерживает оба варианта.
 - Свободный LAN-порт (по умолчанию `8095`); вход проверяется через веб-интерфейс Keenetic (NDMS `/auth`, по умолчанию `http://192.168.1.1/auth`).
 - Для проверки и автообновления панели нужен доступ с роутера к GitHub (`raw.githubusercontent.com` и `github.com`). Без него установка и обычная работа панели продолжают работать, а проверка обновлений вернёт ошибку.
 - В `03_inbounds.json` XKeen должен быть inbound на порту `1181` (redirect/dokodemo-door); локальный SOCKS `127.0.0.1:1182` для health-check watchdog `install.sh` добавляет сам, если его нет (с резервной копией). Если порты отличаются, измените константы в `lib.sh` / `ops.sh` или переменную `HX_HEALTH_SOCKS_PORT`.
 
-Пакеты Entware (`jq`, `curl`, `ca-bundle`, `lighttpd`, `lighttpd-mod-cgi`, `lighttpd-mod-setenv`, `php8-cgi`, `php8-mod-curl`, `php8-mod-sodium`) `install.sh` доустанавливает сам, если их нет. Установка и обновление выполняются от `root`, потому что панель редактирует `/opt/etc/xray/configs` и управляет `S99xkeen`.
+Пакеты Entware (`jq`, `curl`, `ca-bundle`, `lighttpd`, `lighttpd-mod-cgi`, `lighttpd-mod-setenv`, `php8-cgi`, `php8-mod-curl`, `php8-mod-sodium`) `install.sh` доустанавливает сам, если их нет. Установка и обновление выполняются от `root`, потому что панель редактирует `/opt/etc/xray/configs` и управляет init-скриптом XKeen.
 
 ## Установка
 
@@ -266,7 +266,7 @@ system configuration save
 
 - `HX_NDM_AUTH_URL` — адрес NDMS `/auth` (по умолчанию `http://<LAN_IP>/auth`).
 - `HX_XRAY_CFG`, `HX_OUTBOUNDS`, `HX_AUTO_CFG` — пути конфигурации Xray.
-- `HX_XKEEN_INIT` — путь к init-скрипту XKeen.
+- `HX_XKEEN_INIT` — путь к init-скрипту XKeen (`/opt/etc/init.d/S24xray` или `/opt/etc/init.d/S99xkeen`, определяется автоматически).
 - `HX_DEVICE_MODEL`, `HX_DEVICE_OS` — заголовки, отправляемые при запросе подписки (`X-Device-Model`, `X-Device-OS`); при необходимости укажите модель своего роутера.
 
 ### Автообновление подписок
@@ -423,7 +423,7 @@ if [ -f /opt/etc/hrenvpn-xray/backups/03_inbounds.pre-health-socks.json ]; then
 fi
 
 /opt/sbin/xray run -test -confdir /opt/etc/xray/configs
-/opt/etc/init.d/S99xkeen restart
+/opt/etc/init.d/S24xray restart 2>/dev/null || /opt/etc/init.d/S99xkeen restart
 
 # Удалить файлы панели
 rm -rf /opt/etc/hrenvpn-xray /opt/var/log/hrenvpn-xray /tmp/hrenvpn-xray
@@ -471,6 +471,8 @@ crontab -l 2>/dev/null || cat /opt/var/spool/cron/crontabs/root
 - **Автообновление подписок не запускается** — проверьте строку `sub-refresh.sh` в crontab, `enabled` в `.sub_auto` и `panel.log`.
 - **Не удалось проверить обновления панели (`502`)** — нет доступа к `raw.githubusercontent.com` с роутера; проверьте DNS/маршрут и повторите.
 - **Обновление панели зависло / `409`** — уже выполняется другой worker; lock `/tmp/hrenvpn-xray/app-update.lock` устаревает через 900 секунд, после этого обновление можно повторить.
+- **`curl: undefined symbol: curl_multi_get_offt` после `opkg install`** — в Entware обновился только `curl`, а `libcurl` остался старым. Выполните `opkg update && opkg upgrade libcurl` (при необходимости `opkg install --force-reinstall libcurl libnghttp2 curl ca-bundle`) и проверьте `LD_BIND_NOW=1 curl -V`.
+- **`xkeen: not found` или отсутствует `/opt/etc/init.d/S99xkeen`** — установщик XKeen мог не скачать/распаковать архив. Скачайте `xkeen.tar` вручную в `/tmp`, распакуйте в `/opt/sbin` (`tar -xvf /tmp/xkeen.tar -C /opt/sbin --overwrite`) и запустите `/opt/sbin/xkeen -i`. В современных версиях XKeen init-скрипт называется `/opt/etc/init.d/S24xray`, а не `S99xkeen` — панель с версии `1.0.6` поддерживает оба.
 - **Автообновление панели не запускается** — проверьте строку `update.sh auto` в crontab, `enabled` в `.app_update` и записи `app-update` в `panel.log`.
 - **График показывает `Uplink / eth3` вместо `Xray / Proxy0`** — интерфейс `Proxy0` ещё не создан или не поднят. Проверьте `tail -n 50 /opt/var/log/hrenvpn-xray/panel.log`, `crontab -l`, `ndmc -c "show interface Proxy0"` и `cat /opt/etc/hrenvpn-xray/proxy0.uplink`. Запустите `/opt/etc/hrenvpn-xray/proxy0-setup.sh` вручную. Если в `/rci/show/version` нет компонента `proxy`, скрипт сам поставит его и перезагрузит роутер один раз; после загрузки настройка завершится автоматически.
 - **`unsupported interface type: "Proxy"` при создании `Proxy0`** — в прошивке не установлен NDMS-компонент `proxy`. Установите его через `ndmc -c "components install proxy"` и `ndmc -c "components commit"` (роутер перезагрузится) либо дождитесь, пока это сделает `proxy0-setup.sh`.

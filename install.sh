@@ -12,7 +12,7 @@ LOGDIR="/opt/var/log/hrenvpn-xray"
 RUN_DIR="/tmp/hrenvpn-xray"
 XRAY_CFG="/opt/etc/xray/configs"
 XRAY_BIN="/opt/sbin/xray"
-XKEEN_INIT="/opt/etc/init.d/S99xkeen"
+XKEEN_INIT=""
 LIGHTTPD="/opt/sbin/lighttpd"
 PHP_CGI="/opt/bin/php8-cgi"
 JQ="/opt/bin/jq"
@@ -224,7 +224,16 @@ done
 [ -d "$XRAY_CFG" ] && [ -f "$XRAY_CFG/04_outbounds.json" ] \
     || die "XKeen/Xray not found: $XRAY_CFG/04_outbounds.json (install XKeen first, see README)"
 [ -x "$XRAY_BIN" ] || die "Xray binary not found: $XRAY_BIN (install XKeen first, see README)"
-[ -x "$XKEEN_INIT" ] || die "XKeen init script not found: $XKEEN_INIT (install XKeen first, see README)"
+# XKeen init script differs between versions: modern XKeen uses S24xray,
+# older versions and the light bundle use S99xkeen.
+if [ -f "/opt/etc/xray/light-bundle" ] && [ -x "/opt/etc/init.d/S99xkeen" ]; then
+    XKEEN_INIT="/opt/etc/init.d/S99xkeen"
+elif [ -x "/opt/etc/init.d/S24xray" ]; then
+    XKEEN_INIT="/opt/etc/init.d/S24xray"
+elif [ -x "/opt/etc/init.d/S99xkeen" ]; then
+    XKEEN_INIT="/opt/etc/init.d/S99xkeen"
+fi
+[ -n "$XKEEN_INIT" ] || die "XKeen init script not found: /opt/etc/init.d/S24xray or /opt/etc/init.d/S99xkeen (install XKeen first, see README)"
 
 ensure_dependencies
 

@@ -30,7 +30,14 @@ HX_XRAY_BIN="/opt/sbin/xray"
 HX_XRAY_CFG="/opt/etc/xray/configs"
 HX_OUTBOUNDS="$HX_XRAY_CFG/04_outbounds.json"
 HX_AUTO_CFG="$HX_XRAY_CFG/07_hx_auto.json"
+# XKeen init script differs between versions: modern XKeen uses S24xray,
+# the older/light bundle uses S99xkeen.
 HX_XKEEN_INIT="/opt/etc/init.d/S99xkeen"
+if [ -f "/opt/etc/xray/light-bundle" ] && [ -x "/opt/etc/init.d/S99xkeen" ]; then
+    HX_XKEEN_INIT="/opt/etc/init.d/S99xkeen"
+elif [ -x "/opt/etc/init.d/S24xray" ]; then
+    HX_XKEEN_INIT="/opt/etc/init.d/S24xray"
+fi
 HX_NDMC="/bin/ndmc"
 HX_BACKUPS="$HX_DIR/backups"
 HX_SUB_UA="HrenVPN-XRay-Panel/1.0"
