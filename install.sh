@@ -4,6 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.sh | sh
 # Or from a local checkout: sh install.sh
 set -u
+export PATH="/opt/bin:/opt/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 DEST="/opt/etc/hrenvpn-xray"
 INIT_DST="/opt/etc/init.d/S99hrenvpn-xray"
