@@ -63,6 +63,7 @@
   - `auto-select.sh` — плановый тест скорости и выбор сервера (не чаще раза в 3 часа при включённом автовыборе; внеочередной запуск — при failover);
   - `watchdog.sh` — проверка доступности туннеля (цикл с интервалом 30 секунд, запускается из cron как singleton);
   - `sub-refresh.sh` — автообновление подписок по расписанию (проверка каждую минуту, фактическое обновление — когда наступил срок или запрошен запуск);
+  - `keendns-sync.sh` — автоисправление KeenDNS-прокси: если опубликованный сервис (`ip http proxy`) указывает upstream на loopback (`127.0.0.1:<порт панели>`), он переписывается на `HX_LISTEN_IP:<порт панели>` и конфигурация сохраняется (иначе KeenDNS отдаёт `502 Bad Gateway`);
   - `update.sh auto` — автообновление панели (cron каждые 10 минут; проверяет срок по `.app_update.interval`, сверяет `VERSION` с GitHub и при наличии новой версии устанавливает её).
 - Ручное и автоматическое обновление подписок используют общий lock `/tmp/hrenvpn-xray/sub-refresh.lock`; при занятом lock ручной API возвращает `409 Conflict`.
 - Самообновление использует отдельный lock `/tmp/hrenvpn-xray/app-update.lock` (устаревает через 900 секунд); ручной `update/run` и `update/check` при занятом lock возвращают `409 Conflict`.
@@ -128,7 +129,7 @@ curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.
 - **не перезаписывает** `state.json`, `backups/` и пользовательские данные; на чистой установке создаёт начальный `state.json` с правами `600`;
 - один раз сохраняет копию штатного `04_outbounds.json` в `backups/04_outbounds.pre-install.json`;
 - если в `03_inbounds.json` нет локального SOCKS `127.0.0.1:1182`, добавляет его для watchdog (с бэкапом `backups/03_inbounds.pre-health-socks.json`, проверкой `xray run -test` и перезапуском XKeen; существующий inbound не трогается);
-- добавляет в crontab `root` (без дублирования и без удаления других задач) строки для `ip-sync.sh`, `auto-select.sh`, `watchdog.sh`, `sub-refresh.sh`;
+- добавляет в crontab `root` (без дублирования и без удаления других задач) строки для `ip-sync.sh`, `auto-select.sh`, `watchdog.sh`, `sub-refresh.sh`, `keendns-sync.sh`, `update.sh auto`;
 - проверяет синтаксис lighttpd, shell-скриптов и PHP;
 - перезапускает только экземпляр панели `S99hrenvpn-xray`.
 
@@ -190,7 +191,13 @@ ip http proxy hvp upstream http 192.168.1.1 8095
 system configuration save
 ```
 
-Если ошибочно указать `upstream 127.0.0.1 8095`, KeenDNS отвечает **`502 Bad Gateway`**: на loopback панель не слушает. Проверить настройку: `GET /rci/show/ip/http/proxy/hvp` (должно быть `"upstream": "192.168.1.1:8095"`).
+Если ошибочно указать `upstream 127.0.0.1 8095`, KeenDNS отвечает **`502 Bad Gateway`**: на loopback панель не слушает. Начиная с версии `1.0.1` это исправляется автоматически: `install.sh` запускает `keendns-sync.sh` сразу после установки и добавляет его в cron каждую минуту. Скрипт находит прокси с upstream `127.0.0.1:<порт панели>` / `localhost:<порт>` / `[::1]:<порт>`, переписывает upstream на `http HX_LISTEN_IP HX_LISTEN_PORT`, сохраняет конфигурацию роутера и пишет запись `keendns sync` в `panel.log`. Чужие прокси и другие порты не трогаются. При необходимости можно запустить вручную:
+
+```sh
+/opt/etc/hrenvpn-xray/keendns-sync.sh
+```
+
+Проверить настройку: `GET /rci/show/ip/http/proxy/hvp` (должно быть `"upstream": "192.168.1.1:8095"`).
 
 Публикация через KeenDNS открывает панель из интернета по HTTPS. Вход по-прежнему требует логин и пароль Keenetic (NDMS), действует ограничение попыток входа; используйте надёжный пароль и закрывайте публикацию, если удалённый доступ не нужен.
 
@@ -304,6 +311,7 @@ curl -sS -b /tmp/hx-cookies.txt "http://<LAN_IP>:8095/cgi-bin/api.sh/status"
 | `/opt/etc/hrenvpn-xray/lighttpd.conf.in` | Шаблон конфигурации lighttpd |
 | `/opt/etc/hrenvpn-xray/lighttpd.conf` | Сгенерированная конфигурация lighttpd |
 | `/opt/etc/hrenvpn-xray/update.sh` | Фоновый worker самообновления панели |
+| `/opt/etc/hrenvpn-xray/keendns-sync.sh` | Автоисправление KeenDNS upstream на LAN-адрес панели |
 | `/opt/etc/init.d/S99hrenvpn-xray` | Управление экземпляром панели |
 | `/opt/var/log/hrenvpn-xray/panel.log` | Журнал действий и фоновых задач |
 | `/opt/var/log/hrenvpn-xray/lighttpd-error.log` | Ошибки lighttpd |
@@ -388,7 +396,7 @@ crontab -l 2>/dev/null || cat /opt/var/spool/cron/crontabs/root
 - **`401` при входе** — неверный логин/пароль Keenetic или недоступен NDMS `/auth`; проверьте `http://<LAN_IP>/auth` и `HX_NDM_AUTH_URL`.
 - **Панель не открывается** — проверьте `S99hrenvpn-xray status`, `lighttpd-error.log`, что `HX_LISTEN_IP` совпадает с LAN-адресом роутера, а порт не занят.
 - **`502` при входе** — PHP не смог обратиться к NDMS или отсутствует расширение `sodium`/`curl`.
-- **`502 Bad Gateway` при открытии через KeenDNS** — upstream `ip http proxy` указывает на `127.0.0.1:8095`, а панель слушает LAN-адрес (`192.168.1.1:8095`). Исправьте: `ip http proxy <имя> upstream http 192.168.1.1 8095` и `system configuration save`.
+- **`502 Bad Gateway` при открытии через KeenDNS** — upstream `ip http proxy` указывает на `127.0.0.1:8095`, а панель слушает LAN-адрес (`192.168.1.1:8095`). С версии `1.0.1` это исправляет `keendns-sync.sh` (запускается установщиком и cron каждую минуту). Вручную: `/opt/etc/hrenvpn-xray/keendns-sync.sh`, либо `ip http proxy <имя> upstream http 192.168.1.1 8095` и `system configuration save`.
 - **Обновление подписки зависло / `409`** — уже выполняется другое обновление; lock автоматически считается устаревшим через 900 секунд.
 - **Автообновление подписок не запускается** — проверьте строку `sub-refresh.sh` в crontab, `enabled` в `.sub_auto` и `panel.log`.
 - **Не удалось проверить обновления панели (`502`)** — нет доступа к `raw.githubusercontent.com` с роутера; проверьте DNS/маршрут и повторите.
@@ -420,6 +428,7 @@ HRENAVIGATOR/
         ├── ip-sync.sh
         ├── sub-refresh.sh
         ├── update.sh
+        ├── keendns-sync.sh
         ├── ndm_auth.php
         ├── vless_parse.awk
         ├── panel.conf
