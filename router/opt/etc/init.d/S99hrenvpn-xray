@@ -1,6 +1,7 @@
 #!/bin/sh
 # hrenvpn-xray: control script for the dedicated lighttpd panel instance.
 # Start order: S99 (after network and the existing Entware lighttpd).
+export PATH="/opt/bin:/opt/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 NAME="hrenvpn-xray"
 DIR="/opt/etc/hrenvpn-xray"
