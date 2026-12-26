@@ -1244,36 +1244,77 @@ hx_probe_server() { # $1 = server id; sets PROBE_JSON
 
 hx_speed_dl_once() { # $1 port $2 bytes $3 errfile [$4 max_time=25] -> echoes "bytes_per_sec bytes"
     _sd_port="$1"; _sd_req="$2"; _sd_err="$3"; _sd_to="${4:-25}"
-    _sd_out=$(curl -sS --fail --socks5-hostname "127.0.0.1:$_sd_port" \
-        --connect-timeout 8 --max-time "$_sd_to" -o /dev/null \
-        -w '%{http_code} %{size_download} %{speed_download}' \
-        "https://speed.cloudflare.com/__down?bytes=$_sd_req" 2>"$_sd_err") || return 1
-    _sd_http=$(printf '%s' "$_sd_out" | awk '{print $1}')
-    _sd_got=$(printf '%s' "$_sd_out" | awk '{print $2}')
-    _sd_spd=$(printf '%s' "$_sd_out" | awk '{print $3}')
-    [ "$_sd_http" = "200" ] || return 1
-    _sd_ok=$(awk -v g="$_sd_got" -v r="$_sd_req" -v s="$_sd_spd" 'BEGIN { if (g+0 >= r*0.9 && s+0 > 0) print 1; else print 0 }')
-    [ "$_sd_ok" = "1" ] || return 1
-    awk -v s="$_sd_spd" -v g="$_sd_got" 'BEGIN { printf "%.0f %.0f", s+0, g+0 }'
+    _sd_tmp_err="${_sd_err}.try"
+    : > "$_sd_err"
+    for _sd_url in \
+        "https://speed.cloudflare.com/__down?bytes=$_sd_req" \
+        "https://httpbin.org/bytes/$_sd_req" \
+        "https://speedtest.selectel.ru/10MB"; do
+        _sd_out=$(curl -sS --socks5-hostname "127.0.0.1:$_sd_port" \
+            --connect-timeout 8 --max-time "$_sd_to" -o /dev/null \
+            -w '%{http_code} %{size_download} %{speed_download}' \
+            "$_sd_url" 2>"$_sd_tmp_err")
+        _sd_rc=$?
+        _sd_http=$(printf '%s' "$_sd_out" | awk '{print $1}')
+        _sd_got=$(printf '%s' "$_sd_out" | awk '{print $2}')
+        _sd_spd=$(printf '%s' "$_sd_out" | awk '{print $3}')
+        if [ "$_sd_rc" = "0" ] && [ "$_sd_http" = "200" ]; then
+            _sd_ok=$(awk -v g="$_sd_got" -v r="$_sd_req" -v s="$_sd_spd" 'BEGIN { if (g+0 >= r*0.9 && s+0 > 0) print 1; else print 0 }')
+            if [ "$_sd_ok" = "1" ]; then
+                : > "$_sd_err"
+                rm -f "$_sd_tmp_err"
+                awk -v s="$_sd_spd" -v g="$_sd_got" 'BEGIN { printf "%.0f %.0f", s+0, g+0 }'
+                return 0
+            fi
+            echo "HTTP $_sd_http, short download" > "$_sd_err"
+        elif [ -n "$_sd_http" ] && [ "$_sd_http" != "000" ]; then
+            echo "HTTP $_sd_http" > "$_sd_err"
+        else
+            tail -n 1 "$_sd_tmp_err" 2>/dev/null > "$_sd_err"
+            [ -s "$_sd_err" ] || echo "curl exit $_sd_rc" > "$_sd_err"
+        fi
+    done
+    rm -f "$_sd_tmp_err"
+    return 1
 }
 
 hx_speed_ul_once() { # $1 port $2 file $3 errfile -> echoes "bytes_per_sec bytes"
     _su_port="$1"; _su_file="$2"; _su_err="$3"
     _su_req=$(wc -c < "$_su_file" 2>/dev/null | awk '{print $1}')
     case "$_su_req" in ''|*[!0-9]*) return 1 ;; esac
-    _su_out=$(curl -sS --fail --socks5-hostname "127.0.0.1:$_su_port" \
-        --connect-timeout 8 --max-time 25 -X POST \
-        -H 'Expect:' -H 'Content-Type: application/octet-stream' \
-        --data-binary @"$_su_file" -o /dev/null \
-        -w '%{http_code} %{size_upload} %{speed_upload}' \
-        "https://speed.cloudflare.com/__up" 2>"$_su_err") || return 1
-    _su_http=$(printf '%s' "$_su_out" | awk '{print $1}')
-    _su_got=$(printf '%s' "$_su_out" | awk '{print $2}')
-    _su_spd=$(printf '%s' "$_su_out" | awk '{print $3}')
-    [ "$_su_http" = "200" ] || return 1
-    _su_ok=$(awk -v g="$_su_got" -v r="$_su_req" -v s="$_su_spd" 'BEGIN { if (g+0 >= r*0.9 && s+0 > 0) print 1; else print 0 }')
-    [ "$_su_ok" = "1" ] || return 1
-    awk -v s="$_su_spd" -v g="$_su_got" 'BEGIN { printf "%.0f %.0f", s+0, g+0 }'
+    _su_tmp_err="${_su_err}.try"
+    : > "$_su_err"
+    for _su_url in \
+        "https://speed.cloudflare.com/__up" \
+        "https://httpbin.org/post"; do
+        _su_out=$(curl -sS --socks5-hostname "127.0.0.1:$_su_port" \
+            --connect-timeout 8 --max-time 25 -X POST \
+            -H 'Expect:' -H 'Content-Type: application/octet-stream' \
+            --data-binary @"$_su_file" -o /dev/null \
+            -w '%{http_code} %{size_upload} %{speed_upload}' \
+            "$_su_url" 2>"$_su_tmp_err")
+        _su_rc=$?
+        _su_http=$(printf '%s' "$_su_out" | awk '{print $1}')
+        _su_got=$(printf '%s' "$_su_out" | awk '{print $2}')
+        _su_spd=$(printf '%s' "$_su_out" | awk '{print $3}')
+        if [ "$_su_rc" = "0" ] && [ "$_su_http" = "200" ]; then
+            _su_ok=$(awk -v g="$_su_got" -v r="$_su_req" -v s="$_su_spd" 'BEGIN { if (g+0 >= r*0.9 && s+0 > 0) print 1; else print 0 }')
+            if [ "$_su_ok" = "1" ]; then
+                : > "$_su_err"
+                rm -f "$_su_tmp_err"
+                awk -v s="$_su_spd" -v g="$_su_got" 'BEGIN { printf "%.0f %.0f", s+0, g+0 }'
+                return 0
+            fi
+            echo "HTTP $_su_http, short upload" > "$_su_err"
+        elif [ -n "$_su_http" ] && [ "$_su_http" != "000" ]; then
+            echo "HTTP $_su_http" > "$_su_err"
+        else
+            tail -n 1 "$_su_tmp_err" 2>/dev/null > "$_su_err"
+            [ -s "$_su_err" ] || echo "curl exit $_su_rc" > "$_su_err"
+        fi
+    done
+    rm -f "$_su_tmp_err"
+    return 1
 }
 
 hx_speed_err_detail() { # $1 errfile -> sanitized short line
@@ -1371,7 +1412,7 @@ hx_speedtest_server() { # $1 = server id [$2 = manual|auto]; sets SPEED_JSON
         if [ -n "$_bal" ]; then
             if jq --arg bal "$_bal" '
                 .routing = ((.routing // {}) + {
-                    rules: ([{type: "field", domain: ["speed.cloudflare.com"], balancerTag: $bal}] +
+                    rules: ([{type: "field", domain: ["speed.cloudflare.com", "httpbin.org", "speedtest.selectel.ru"], balancerTag: $bal}] +
                         ((.routing.rules // []) | if type == "array" then . else [] end))
                 })
             ' "$td/config.json" > "$td/config2.json"; then
