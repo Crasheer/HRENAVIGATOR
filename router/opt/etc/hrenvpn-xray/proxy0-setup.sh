@@ -1,24 +1,28 @@
 #!/bin/sh
 # hrenvpn-xray: ensure the native Keenetic "Proxy0" interface exists and is
-# configured like the reference home router:
+# configured:
 #
 #   interface Proxy0
 #       description Xray
 #       security-level public
-#       ip global 65501
+#       ip global <priority below the WAN provider>
 #       proxy protocol socks5
 #       proxy upstream 127.0.0.1 1182
 #       up
+#
+# The provider uplink stays the primary (default) connection: Proxy0 gets a
+# priority one lower than the detected WAN interface (e.g. 699 for provider
+# priority 700), and an existing Proxy0 priority below the provider is kept.
+# The router graph uses "Xray / Proxy0" while the provider remains default.
 #
 # Proxy0 is what makes the router graph show "Xray / Proxy0" instead of the
 # provider uplink. The "proxy" NDMS component may be absent on a fresh router:
 # in that case the script queues it once, commits the installation (the router
 # reboots) and lets the next cron run create Proxy0.
 #
-# Proxy0 becomes the default route (priority 65501). To keep management access
-# alive, KeenDNS/NDNS cloud peers and WireGuard endpoints get static host routes
-# through the WAN uplink before Proxy0 is brought up. Xray outbounds are bound
-# to the WAN netdev so Xray's own traffic never loops back into Proxy0.
+# Bypass routes keep KeenDNS/NDNS cloud peers and WireGuard endpoints on the
+# WAN uplink (also when Proxy0 is selected by a policy or becomes failover).
+# Xray outbounds are bound to the WAN netdev so Xray's own traffic never loops.
 #
 # Safe to run from cron every minute: changes are applied only when needed.
 set -u
@@ -28,7 +32,6 @@ umask 077
 [ -r /opt/etc/hrenvpn-xray/panel.conf ] && . /opt/etc/hrenvpn-xray/panel.conf
 
 PX_SOCKS_PORT=1182
-PX_PRIORITY=65501
 PX_UPLINK_FILE="$HX_DIR/proxy0.uplink"
 PX_READY_MARK="$HX_DIR/proxy0.ready"
 PX_COMP_ATTEMPT="$HX_DIR/proxy0.component.attempt"
@@ -299,6 +302,17 @@ if [ "$(cat "$PX_UPLINK_FILE" 2>/dev/null)" != "$_ndms $_netdev" ]; then
     px_say "WAN uplink: $_ndms ($_netdev)"
 fi
 
+# The provider uplink must stay the primary (default) connection. Proxy0 gets
+# the next lower priority; if it already has any priority below the provider
+# (for example after manual tuning in the Keenetic UI), keep it as is.
+_provider_prio=$(printf '%s' "$_ifs" | jq -r --arg n "$_ndms" '.[$n].priority // 0' 2>/dev/null)
+case "$_provider_prio" in ''|*[!0-9]*) _provider_prio=0 ;; esac
+_px_priority=""
+if [ "$_provider_prio" -gt 1 ]; then
+    _px_priority=$((_provider_prio - 1))
+    [ "$_px_priority" -gt 65534 ] && _px_priority=65534
+fi
+
 # Keep the panel's Xray uplink on a real kernel netdev (fixes stale/empty values).
 if [ -f "$HX_STATE" ]; then
     _cur=$(jq -r '.uplink_iface // ""' "$HX_STATE" 2>/dev/null)
@@ -500,10 +514,28 @@ if [ "$_px_failed" = "0" ] && ! px_have_line "security-level public"; then
     _px_block="$_px_block
     security-level public"
 fi
-if [ "$_px_failed" = "0" ] && ! px_have_line "ip global $PX_PRIORITY"; then
-    px_apply "interface Proxy0 ip global $PX_PRIORITY" || _px_failed=1
-    _px_block="$_px_block
-    ip global $PX_PRIORITY"
+_px_effective_prio=""
+if [ "$_px_failed" = "0" ]; then
+    _px_cur_prio=$(printf '%s\n' "$_px_block" | awk '$1 == "ip" && $2 == "global" { print $3; exit }')
+    case "$_px_cur_prio" in ''|*[!0-9]*) _px_cur_prio="" ;; esac
+    if [ -n "$_px_priority" ]; then
+        if [ -n "$_px_cur_prio" ] && [ "$_px_cur_prio" -ge 1 ] && [ "$_px_cur_prio" -lt "$_provider_prio" ]; then
+            # Already below the provider: respect manual priority tuning.
+            _px_effective_prio="$_px_cur_prio"
+        else
+            px_apply "interface Proxy0 ip global $_px_priority" || _px_failed=1
+            _px_block="$_px_block
+    ip global $_px_priority"
+            _px_effective_prio="$_px_priority"
+        fi
+    else
+        if [ -n "$_px_cur_prio" ]; then
+            px_apply "interface Proxy0 no ip global" || _px_failed=1
+            _px_block="$_px_block
+    no ip global"
+        fi
+        _px_effective_prio="none"
+    fi
 fi
 if [ "$_px_failed" = "0" ] && ! px_have_line "proxy protocol socks5"; then
     px_apply "interface Proxy0 proxy protocol socks5" || _px_failed=1
@@ -531,7 +563,7 @@ if [ "$_px_changed" = "1" ] || [ ! -f "$PX_READY_MARK" ]; then
         printf '%s\n' 'v1' > "$PX_READY_MARK" 2>/dev/null || true
         chmod 600 "$PX_READY_MARK" 2>/dev/null || true
         if [ "$_px_changed" = "1" ]; then
-            px_say "Proxy0 configured (socks5 127.0.0.1:$PX_SOCKS_PORT, priority $PX_PRIORITY, via $_ndms)"
+            px_say "Proxy0 configured (socks5 127.0.0.1:$PX_SOCKS_PORT, priority ${_px_effective_prio:-none}, provider $_ndms priority $_provider_prio remains primary)"
         fi
     else
         px_issue "configuration save failed after Proxy0 update"
@@ -541,12 +573,14 @@ fi
 
 # ---------------------------------------------------------------- runtime check / NDMS 5.2 IPv4 fix
 px_px_state() {
-    _pxj=$(px_rci show/interface | jq -c '.Proxy0 // {}' 2>/dev/null)
+    _px_all=$(px_rci show/interface)
+    _pxj=$(printf '%s' "$_px_all" | jq -c '.Proxy0 // {}' 2>/dev/null)
     [ -n "$_pxj" ] || _pxj='{}'
     _pstate=$(printf '%s' "$_pxj" | jq -r '.state // ""' 2>/dev/null)
     _player4=$(printf '%s' "$_pxj" | jq -r '.summary.layer.ipv4 // ""' 2>/dev/null)
     _pdefault=$(printf '%s' "$_pxj" | jq -r '.defaultgw // false' 2>/dev/null)
     _plink=$(printf '%s' "$_pxj" | jq -r '.link // ""' 2>/dev/null)
+    _prov_default=$(printf '%s' "$_px_all" | jq -r --arg n "$_ndms" '.[$n].defaultgw // false' 2>/dev/null)
 }
 
 px_px_state
@@ -589,10 +623,11 @@ fi
 
 if [ "$_pstate" != "up" ] || [ "$_player4" != "running" ]; then
     px_issue "Proxy0 is not ready (state=${_pstate:-?}, link=${_plink:-?}, ipv4=${_player4:-?}, default=${_pdefault:-?})"
+elif [ "$_pdefault" = "true" ]; then
+    px_issue "Proxy0 became the default route; provider $_ndms must stay primary (priority=$_provider_prio, Proxy0 priority=${_px_effective_prio:-existing})"
+elif [ "$_prov_default" != "true" ]; then
+    px_issue "provider $_ndms is not the default route (defaultgw=$_prov_default, Proxy0 defaultgw=$_pdefault)"
 else
     rm -f "$PX_WARN_TS" 2>/dev/null || true
-    if [ "$_pdefault" != "true" ]; then
-        px_issue "Proxy0 is up but not the default route (defaultgw=$_pdefault)"
-    fi
 fi
 exit 0
