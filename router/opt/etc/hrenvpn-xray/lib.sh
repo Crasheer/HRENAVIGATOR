@@ -31,6 +31,7 @@ HX_XRAY_CFG="/opt/etc/xray/configs"
 HX_OUTBOUNDS="$HX_XRAY_CFG/04_outbounds.json"
 HX_AUTO_CFG="$HX_XRAY_CFG/07_hx_auto.json"
 HX_XKEEN_INIT="/opt/etc/init.d/S99xkeen"
+HX_NDMC="/bin/ndmc"
 HX_BACKUPS="$HX_DIR/backups"
 HX_SUB_UA="HrenVPN-XRay-Panel/1.0"
 HX_SUB_AUTO_UA="Happ/3.1.0"
@@ -49,6 +50,16 @@ HX_APP_UPDATE_STALE="${HX_APP_UPDATE_STALE:-900}"
 
 mkdir -p "$HX_RUN" "$HX_SESS_DIR" "$HX_LOG_DIR" "$HX_BACKUPS" 2>/dev/null
 chmod 700 "$HX_RUN" "$HX_SESS_DIR" 2>/dev/null
+
+# NDMS CLI. lighttpd CGI inherits Entware's LD_LIBRARY_PATH, which makes the
+# system /bin/ndmc fail with "initialization failure"; drop it in a subshell.
+hx_ndmc() {
+    if [ -x "$HX_NDMC" ]; then
+        ( unset LD_LIBRARY_PATH; "$HX_NDMC" "$@" )
+    else
+        ( unset LD_LIBRARY_PATH; ndmc "$@" )
+    fi
+}
 
 hx_log() {
     printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$HX_PANEL_LOG" 2>/dev/null
@@ -86,7 +97,7 @@ hx_router_hwid() {
 }
 
 hx_router_os_version() {
-    ver=$(ndmc -c "show version" 2>/dev/null | awk '/release:/{print $2; exit}')
+    ver=$(hx_ndmc -c "show version" 2>/dev/null | awk '/release:/{print $2; exit}')
     [ -n "$ver" ] || ver="unknown"
     printf '%s' "$ver"
 }

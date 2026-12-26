@@ -1812,7 +1812,7 @@ hx_traffic_read() { # echoes "source iface rx tx rxspeed txspeed label" or retur
     # traffic of the active connection, including every proxied client.
     # rxspeed/txspeed are NDMS's own smoothed rates in bit/s — the same values
     # the Keenetic app displays; '-' means unavailable (use counter delta).
-    _p=$(ndmc -c "show interface Proxy0 stat" 2>/dev/null) || _p=""
+    _p=$(hx_ndmc -c "show interface Proxy0 stat" 2>/dev/null) || _p=""
     if [ -n "$_p" ]; then
         _rx=$(printf '%s\n' "$_p" | awk '/rxbytes:/ { print $2; exit }')
         _tx=$(printf '%s\n' "$_p" | awk '/txbytes:/ { print $2; exit }')

@@ -60,6 +60,7 @@
   - `07_hx_auto.json` — дополнительный файл с `routing` / `burstObservatory` / `observatory` для авто-профилей (создаётся и удаляется панелью).
 - Перед применением конфигурация проверяется `xray run -test -confdir <tmp>`. При ошибке изменения откатываются; перед изменением создаётся резервная копия в `/opt/etc/hrenvpn-xray/backups/`.
 - Xray outbounds привязываются к реальному сетевому интерфейсу WAN (`sockopt.interface`). Это не даёт собственному трафику Xray уйти в `Proxy0` и зациклиться, когда `Proxy0` становится маршрутом по умолчанию. `proxy0-setup.sh` также исправляет устаревшее/несуществующее имя интерфейса в `state.json` (например, `eth4` → фактический `eth3`).
+- Запросы панели к NDMS CLI идут через `hx_ndmc` (`lib.sh`): в окружении lighttpd CGI унаследованный Entware `LD_LIBRARY_PATH` ломает системный `/bin/ndmc` (`initialization failure`), поэтому переменная очищается в подоболочке. С версии `1.0.4` это возвращает графику источник `Xray / Proxy0` вместо отката на `Uplink / eth3`.
 - Фоновые задачи запускаются из cron:
   - `ip-sync.sh` — сверка закреплённого IPv4 активного сервера с текущей DNS A-записью (каждые 2 минуты);
   - `auto-select.sh` — плановый тест скорости и выбор сервера (не чаще раза в 3 часа при включённом автовыборе; внеочередной запуск — при failover);
@@ -244,7 +245,7 @@ grep -v '^#' /opt/etc/xkeen/ip_exclude.lst
 tail -n 50 /opt/var/log/hrenvpn-xray/panel.log
 ```
 
-Ожидаемо: `state: up`, `link: up`, `defaultgw: true`, `address: 172.20.12.1`, в `panel.log` есть записи `proxy0 setup: ...`, а `GET /cgi-bin/api.sh/traffic` возвращает `"source":"proxy0"`, `"iface":"Proxy0"` и подпись `Xray / Proxy0`.
+Ожидаемо: `state: up`, `link: up`, `defaultgw: true`, `address: 172.20.12.1`, в `panel.log` есть записи `proxy0 setup: ...`, а `GET /cgi-bin/api.sh/traffic` возвращает `"source":"proxy0"`, `"iface":"Proxy0"` и подпись `Xray / Proxy0`. Если API всё ещё показывает `Uplink / eth3`, проверьте, что установлена версия не ниже `1.0.4` (в CGI `/bin/ndmc` должен запускаться через `hx_ndmc` без `LD_LIBRARY_PATH`).
 
 Если нужно пересоздать/проверить настройку вручную (компонент `proxy` уже установлен):
 

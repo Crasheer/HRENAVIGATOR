@@ -41,10 +41,6 @@ PX_COMPONENT_BACKOFF=21600
 _px_excl_changed=0
 _px_xkeen_restarted=0
 
-NDMC="/bin/ndmc"
-[ -x "$NDMC" ] || NDMC=$(command -v ndmc 2>/dev/null || true)
-[ -n "$NDMC" ] && [ -x "$NDMC" ] || exit 0
-
 px_say() {
     hx_log "proxy0 setup: $*"
 }
@@ -64,7 +60,7 @@ px_rci() {
 }
 
 px_ndm() {
-    "$NDMC" -c "$1" 2>&1
+    hx_ndmc -c "$1" 2>&1
 }
 
 px_is_ipv4() {
@@ -206,7 +202,7 @@ if [ "$_exists" != "true" ]; then
             px_say "cannot queue proxy component (rc=$_rc): $(printf '%s' "$_out" | tr '\r\n' '  ' | cut -c1-160)"
             exit 0
         fi
-        "$NDMC" -c "system configuration save" >/dev/null 2>&1 || true
+        hx_ndmc -c "system configuration save" >/dev/null 2>&1 || true
         _cout=$(px_ndm "components commit")
         _crc=$?
         if [ "$_crc" != "0" ]; then
@@ -224,7 +220,7 @@ if ! pidof xray >/dev/null 2>&1; then
     exit 0
 fi
 
-if ! "$NDMC" -c "show running-config" > "$_tmp_rc" 2>/dev/null || [ ! -s "$_tmp_rc" ]; then
+if ! hx_ndmc -c "show running-config" > "$_tmp_rc" 2>/dev/null || [ ! -s "$_tmp_rc" ]; then
     px_issue "cannot read running-config"
     exit 0
 fi
@@ -447,7 +443,7 @@ _need_presave=0
 [ "$_routes_changed" = "1" ] && _need_presave=1
 [ ! -f "$PX_READY_MARK" ] && _need_presave=1
 if [ "$_need_presave" = "1" ]; then
-    if ! "$NDMC" -c "system configuration save" >/dev/null 2>&1; then
+    if ! hx_ndmc -c "system configuration save" >/dev/null 2>&1; then
         px_issue "configuration save failed before Proxy0 activation"
         exit 0
     fi
@@ -531,7 +527,7 @@ fi
 
 # Save the new Proxy0 configuration; persist marker only after a successful save.
 if [ "$_px_changed" = "1" ] || [ ! -f "$PX_READY_MARK" ]; then
-    if "$NDMC" -c "system configuration save" >/dev/null 2>&1; then
+    if hx_ndmc -c "system configuration save" >/dev/null 2>&1; then
         printf '%s\n' 'v1' > "$PX_READY_MARK" 2>/dev/null || true
         chmod 600 "$PX_READY_MARK" 2>/dev/null || true
         if [ "$_px_changed" = "1" ]; then

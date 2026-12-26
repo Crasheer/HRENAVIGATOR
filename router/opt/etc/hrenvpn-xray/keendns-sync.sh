@@ -38,10 +38,6 @@ fi
 now_ts > "$_lk/ts" 2>/dev/null
 trap 'rm -rf "$_lk" 2>/dev/null' EXIT INT TERM
 
-NDMC="/bin/ndmc"
-[ -x "$NDMC" ] || NDMC=$(command -v ndmc 2>/dev/null || true)
-[ -n "$NDMC" ] && [ -x "$NDMC" ] || exit 0
-
 _rci="http://localhost:79/rci/show/ip/http/proxy"
 _px=$(curl -fsS --connect-timeout 2 --max-time 5 "$_rci" 2>/dev/null) || exit 0
 printf '%s' "$_px" | jq -e 'type == "object"' >/dev/null 2>&1 || exit 0
@@ -60,7 +56,7 @@ for _name in $_names; do
         ''|*[!A-Za-z0-9_-]*) continue ;;
     esac
     _old=$(printf '%s' "$_px" | jq -r --arg n "$_name" '.[$n].upstream // ""' 2>/dev/null)
-    if "$NDMC" -c "ip http proxy $_name upstream http $HX_LISTEN_IP $HX_LISTEN_PORT" >/dev/null 2>&1; then
+    if hx_ndmc -c "ip http proxy $_name upstream http $HX_LISTEN_IP $HX_LISTEN_PORT" >/dev/null 2>&1; then
         _changed=1
         hx_log "keendns sync: proxy=$_name upstream=$_old -> $HX_LISTEN_IP:$HX_LISTEN_PORT"
     else
@@ -69,7 +65,7 @@ for _name in $_names; do
 done
 
 if [ "$_changed" = "1" ]; then
-    "$NDMC" -c "system configuration save" >/dev/null 2>&1 \
+    hx_ndmc -c "system configuration save" >/dev/null 2>&1 \
         || hx_log "keendns sync: configuration save failed"
 fi
 exit 0
