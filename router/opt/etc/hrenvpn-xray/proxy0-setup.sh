@@ -38,6 +38,7 @@ PX_COMP_ATTEMPT="$HX_DIR/proxy0.component.attempt"
 PX_WARN_TS="$HX_DIR/proxy0.warn.ts"
 PX_BOUNCE_TS="$HX_DIR/proxy0.bounce.ts"
 PX_XKEEN_EXCLUDE="/opt/etc/xkeen/ip_exclude.lst"
+PX_XKEEN_HELPER="/opt/etc/xkeen/hx-exclude-print.sh"
 PX_RCI="http://localhost:79/rci"
 PX_NDNS_PEERS="31.135.14.238 178.250.154.58 95.213.212.50 185.162.93.70 87.228.71.67 5.35.2.42"
 PX_COMPONENT_BACKOFF=21600
@@ -127,11 +128,79 @@ px_add_exclude() { # $1 = IPv4 CIDR to exclude from XKeen Redirect
     px_say "XKeen exclude: $_cidr"
 }
 
+px_patch_xkeen_excludes() {
+    _xi="$HX_XKEEN_INIT"
+    [ -x "$_xi" ] || return 0
+    # Older S99xkeen / XKeen already reads ip_exclude.lst natively.
+    grep -Fq 'ip_exclude.lst' "$_xi" 2>/dev/null && return 0
+    _hp="$PX_XKEEN_HELPER"
+    _htmp="$HX_RUN/hx-exclude-print.$$"
+    cat > "$_htmp" <<'HXHELPER'
+#!/bin/sh
+PATH=/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
+f=/opt/etc/xkeen/ip_exclude.lst
+[ -r "$f" ] || exit 0
+sed 's/\r$//' "$f" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^#' | grep -v '^$' | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?' | tr '\n' ' '
+exit 0
+HXHELPER
+    chmod 755 "$_htmp" 2>/dev/null || true
+    if [ ! -f "$_hp" ] || ! cmp -s "$_htmp" "$_hp" 2>/dev/null; then
+        if mv -f "$_htmp" "$_hp" 2>/dev/null; then
+            chmod 755 "$_hp" 2>/dev/null || true
+            _px_excl_changed=1
+            grep -Fq 'hx-exclude-print.sh' "$_xi" 2>/dev/null && px_say "XKeen exclude helper updated"
+        else
+            rm -f "$_htmp" 2>/dev/null
+            px_issue "cannot install XKeen exclude helper"
+            return 0
+        fi
+    else
+        rm -f "$_htmp" 2>/dev/null
+    fi
+    grep -Fq 'hx-exclude-print.sh' "$_xi" 2>/dev/null && return 0
+    grep -Fq 'get_exclude_ip4()' "$_xi" 2>/dev/null || return 0
+
+    if [ ! -f "$HX_BACKUPS/xkeen-init.pre-user-excludes" ]; then
+        cp -p "$_xi" "$HX_BACKUPS/xkeen-init.pre-user-excludes" 2>/dev/null || true
+        chmod 600 "$HX_BACKUPS/xkeen-init.pre-user-excludes" 2>/dev/null || true
+    fi
+    _xtmp="$HX_RUN/xkeen-init.$$"
+    awk '
+        /^get_exclude_ip4\(\)/ { infn = 1 }
+        infn && !done && /ipv4_my=/ {
+            indent = $0
+            sub(/[^[:blank:]].*$/, "", indent)
+            print indent "# hrenvpn-user-excludes"
+            print indent "ipv4_user=\"\""
+            print indent "[ -x /opt/etc/xkeen/hx-exclude-print.sh ] && ipv4_user=$(/opt/etc/xkeen/hx-exclude-print.sh)"
+            print indent "ipv4_my=$(echo \"${ipv4_eth}${ipv4_exclude}${ipv4_user}\" | tr -s \" \")"
+            done = 1
+            next
+        }
+        { print }
+    ' "$_xi" > "$_xtmp" 2>/dev/null || { rm -f "$_xtmp" 2>/dev/null; px_issue "cannot patch XKeen init for user excludes"; return 0; }
+    if ! grep -Fq 'hx-exclude-print.sh' "$_xtmp" 2>/dev/null || ! sh -n "$_xtmp" >/dev/null 2>&1; then
+        rm -f "$_xtmp" 2>/dev/null
+        px_issue "XKeen init patch failed syntax check; left unchanged"
+        return 0
+    fi
+    chmod 755 "$_xtmp" 2>/dev/null || true
+    if mv -f "$_xtmp" "$_xi" 2>/dev/null; then
+        chmod 755 "$_xi" 2>/dev/null || true
+        _px_excl_changed=1
+        px_say "XKeen init patched to honor ip_exclude.lst"
+    else
+        rm -f "$_xtmp" 2>/dev/null
+        px_issue "cannot install patched XKeen init"
+    fi
+    return 0
+}
+
 # XKeen Redirect intercepts every TCP packet in nat PREROUTING except private
 # ranges and the WAN address. A WireGuard tunnel address in public IP space
-# (for example 11.8.1.7/32) would be redirected to Xray too, cutting off
-# management access to the router over that tunnel. Exclude all non-private
-# WireGuard addresses and their /24 tunnel subnet.
+# (for example 11.8.1.6/32 or 11.8.1.7/32) would be redirected to Xray too,
+# cutting off management access to the router over that tunnel. Exclude all
+# non-private WireGuard addresses and their /24 tunnel subnet.
 px_sync_xkeen_excludes() {
     [ -d /opt/etc/xkeen ] || return 0
     if [ ! -f "$PX_XKEEN_EXCLUDE" ]; then
@@ -150,6 +219,8 @@ px_sync_xkeen_excludes() {
         IFS=$_oldifs
         px_add_exclude "$1.$2.$3.0/24"
     done
+    # Modern XKeen S24xray does not read ip_exclude.lst by itself; add support.
+    px_patch_xkeen_excludes
 }
 
 # Serialize with cron/install runs. A stale lock is dropped after 5 min.
