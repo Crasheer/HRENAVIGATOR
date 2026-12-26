@@ -10,6 +10,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install-xray.sh | sh
 # Or from a local checkout: sh install-xray.sh
 set -u
+export PATH="/opt/bin:/opt/sbin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 DEST_XRAY="/opt/sbin/xray"
 DEST_INIT="/opt/etc/init.d/S99xkeen"
