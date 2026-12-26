@@ -174,6 +174,26 @@ HX_PANEL_TITLE="hrenvpn × Keenetic"
 
 По умолчанию используется стандартный LAN-адрес Keenetic — `192.168.1.1`. Если LAN-адрес вашего роутера другой, измените `HX_LISTEN_IP` в `panel.conf` и повторите вторую команду установки (`curl -fsSL .../install.sh | sh`) или вручную перегенерируйте `lighttpd.conf` и перезапустите `S99hrenvpn-xray`. `install.sh` также обновляет `HX_NDM_AUTH_URL` в `lib.sh` под выбранный `HX_LISTEN_IP`.
 
+### Доступ через KeenDNS
+
+Панель слушает LAN-адрес роутера (`HX_LISTEN_IP`, по умолчанию `192.168.1.1:8095`), а **не** `127.0.0.1`. Если публикуете её через KeenDNS (`ip http proxy`), upstream должен указывать на тот же LAN-адрес и порт:
+
+```text
+KeenDNS-имя:  hvp.crashher.keenetic.pro
+upstream:     http 192.168.1.1 8095
+```
+
+В CLI роутера:
+
+```text
+ip http proxy hvp upstream http 192.168.1.1 8095
+system configuration save
+```
+
+Если ошибочно указать `upstream 127.0.0.1 8095`, KeenDNS отвечает **`502 Bad Gateway`**: на loopback панель не слушает. Проверить настройку: `GET /rci/show/ip/http/proxy/hvp` (должно быть `"upstream": "192.168.1.1:8095"`).
+
+Публикация через KeenDNS открывает панель из интернета по HTTPS. Вход по-прежнему требует логин и пароль Keenetic (NDMS), действует ограничение попыток входа; используйте надёжный пароль и закрывайте публикацию, если удалённый доступ не нужен.
+
 ### Основные параметры `lib.sh`
 
 - `HX_NDM_AUTH_URL` — адрес NDMS `/auth` (по умолчанию `http://<LAN_IP>/auth`).
@@ -368,6 +388,7 @@ crontab -l 2>/dev/null || cat /opt/var/spool/cron/crontabs/root
 - **`401` при входе** — неверный логин/пароль Keenetic или недоступен NDMS `/auth`; проверьте `http://<LAN_IP>/auth` и `HX_NDM_AUTH_URL`.
 - **Панель не открывается** — проверьте `S99hrenvpn-xray status`, `lighttpd-error.log`, что `HX_LISTEN_IP` совпадает с LAN-адресом роутера, а порт не занят.
 - **`502` при входе** — PHP не смог обратиться к NDMS или отсутствует расширение `sodium`/`curl`.
+- **`502 Bad Gateway` при открытии через KeenDNS** — upstream `ip http proxy` указывает на `127.0.0.1:8095`, а панель слушает LAN-адрес (`192.168.1.1:8095`). Исправьте: `ip http proxy <имя> upstream http 192.168.1.1 8095` и `system configuration save`.
 - **Обновление подписки зависло / `409`** — уже выполняется другое обновление; lock автоматически считается устаревшим через 900 секунд.
 - **Автообновление подписок не запускается** — проверьте строку `sub-refresh.sh` в crontab, `enabled` в `.sub_auto` и `panel.log`.
 - **Не удалось проверить обновления панели (`502`)** — нет доступа к `raw.githubusercontent.com` с роутера; проверьте DNS/маршрут и повторите.
