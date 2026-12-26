@@ -230,6 +230,35 @@ ensure_xray_metrics() {
     fi
 }
 
+# Cache the Xray core version. The traffic graph needs Xray >= 26.12.22 for
+# live outbound downlink counters; older cores fall back to WAN counters.
+cache_xray_version() {
+    _xf="$DEST/xray-version"
+    _ver=""
+    if [ -f /opt/etc/xray/light-bundle ]; then
+        _ver=$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^v[0-9]+\.[0-9]+\.[0-9]+/) { sub(/^v/, "", $i); print $i; exit } }' /opt/etc/xray/light-bundle 2>/dev/null)
+    fi
+    if [ -z "$_ver" ] && [ -x "$XRAY_BIN" ]; then
+        _ver=$("$XRAY_BIN" version 2>/dev/null | head -n 1 | awk '{ print $2; exit }')
+    fi
+    _ver=$(printf '%s' "$_ver" | tr -d ' \r\n')
+    case "$_ver" in
+        [0-9]*.[0-9]*.[0-9]*) ;;
+        *) _ver="" ;;
+    esac
+    if [ -z "$_ver" ]; then
+        rm -f "$_xf" 2>/dev/null || true
+        warn "cannot detect Xray version; traffic graph will use WAN counters"
+        return 0
+    fi
+    if printf '%s\n' "$_ver" > "$_xf.tmp" 2>/dev/null && chmod 644 "$_xf.tmp" 2>/dev/null && mv -f "$_xf.tmp" "$_xf" 2>/dev/null; then
+        say "-- Xray core version: $_ver"
+    else
+        rm -f "$_xf.tmp" 2>/dev/null || true
+        warn "cannot save Xray version"
+    fi
+}
+
 validate_ipv4() {
     _vip="$1"
     case "$_vip" in
@@ -383,6 +412,8 @@ fi
 ensure_health_socks_inbound
 # Live traffic graph uses Xray outbound counters (metrics on loopback).
 ensure_xray_metrics
+# Cache Xray version for live-metrics capability (>= 26.12.22) vs WAN fallback.
+cache_xray_version
 
 # Drop legacy local credentials from older panel versions.
 if [ -f "$DEST/auth.conf" ] || [ -f "$DEST/initial-password.txt" ]; then

@@ -1834,6 +1834,31 @@ hx_tail_log() { # $1 file $2 lines
 HX_TRAFFIC_SAMPLE="$HX_RUN/traffic.sample"
 HX_METRICS_URL="http://127.0.0.1:10086/debug/vars"
 
+hx_xray_version_num() { # cached numeric Xray version (e.g. 26.12.22) or returns 1
+    _xv=""
+    if [ -s "$HX_DIR/xray-version" ]; then
+        _xv=$(tr -d '\r\n ' < "$HX_DIR/xray-version" 2>/dev/null | sed 's/^v//')
+    fi
+    if [ -z "$_xv" ] && [ -f /opt/etc/xray/light-bundle ]; then
+        _xv=$(awk '{ for (i=1; i<=NF; i++) if ($i ~ /^v[0-9]+\.[0-9]+\.[0-9]+/) { sub(/^v/, "", $i); print $i; exit } }' /opt/etc/xray/light-bundle 2>/dev/null)
+    fi
+    case "$_xv" in
+        [0-9]*.[0-9]*.[0-9]*) printf '%s' "$_xv"; return 0 ;;
+    esac
+    return 1
+}
+
+hx_traffic_metrics_live() { # Xray >= 26.12.22 updates outbound downlink counters live
+    _xl=$(hx_xray_version_num 2>/dev/null) || return 1
+    awk -v v="$_xl" 'BEGIN {
+        split(v, p, ".");
+        if (p[1]+0 > 26) exit 0;
+        if (p[1]+0 == 26 && p[2]+0 > 12) exit 0;
+        if (p[1]+0 == 26 && p[2]+0 == 12 && p[3]+0 >= 22) exit 0;
+        exit 1;
+    }'
+}
+
 hx_traffic_iface() { # active uplink netdev for the Xray connection
     _if=$(hx_uplink_iface)
     if [ -z "$_if" ] || [ ! -d "/sys/class/net/$_if" ]; then
@@ -1871,15 +1896,20 @@ hx_traffic_read() { # echoes "source iface rx tx rxspeed txspeed label" or retur
     #    (including all Auto balancer outbounds). Works in XKeen Redirect mode,
     #    where LAN TCP traffic enters Xray port 1181 directly and never passes
     #    through the NDMS Proxy0 interface.
-    _m=$(hx_traffic_metrics) || _m=""
-    if [ -n "$_m" ]; then
-        set -- $_m
-        printf 'metrics xray %s %s - - Xray / туннель\n' "$1" "$2"
-        return 0
+    #    Xray < 26.12.22 buffers outbound downlink until a connection closes, so
+    #    the live graph would stay at zero during downloads. Use metrics only on
+    #    26.12.22+ where downlink counters are updated while the stream is open.
+    if hx_traffic_metrics_live; then
+        _m=$(hx_traffic_metrics) || _m=""
+        if [ -n "$_m" ]; then
+            set -- $_m
+            printf 'metrics xray %s %s - - Xray / туннель\n' "$1" "$2"
+            return 0
+        fi
     fi
     # 2) Fallback: kernel counters of the WAN uplink. Xray outbounds are bound
     #    to this netdev (sockopt.interface), so tunnel traffic always shows up
-    #    here even when metrics are unavailable.
+    #    here in real time even on older Xray cores without live downlink stats.
     _if=$(hx_traffic_iface) || _if=""
     if [ -n "$_if" ]; then
         _rx=$(cat "/sys/class/net/$_if/statistics/rx_bytes" 2>/dev/null)
