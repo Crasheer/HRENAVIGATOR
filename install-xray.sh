@@ -1,9 +1,9 @@
 #!/bin/sh
-# HRENAVIGATOR lightweight Xray/XKeen-compatible runtime for Keenetic Giga (mipsel).
-# Intended for routers with very little internal storage:
-#   - Xray-core v26.12.22 linux/mipsel, UPX-packed: ~9.3 MB instead of ~35 MB;
+# HRENAVIGATOR lightweight Xray/XKeen-compatible runtime for Keenetic routers (mipsel and aarch64).
+# Intended for routers with limited internal storage:
+#   - Xray-core v26.12.22, UPX-packed: ~9.3 MB (mipsel) / ~10 MB (aarch64);
 #   - XKeen-compatible init script (Redirect mode, port 1181 + local SOCKS 1182);
-#   - clean default configs, no GeoIP/GeoSite (saves ~10 MB more).
+#   - clean default configs, no GeoIP/GeoSite.
 # All files come from this repository. Root required.
 #
 # One-liner (SSH as root):
@@ -19,7 +19,6 @@ DEST_XKEEN="/opt/etc/xkeen"
 DEST_DAT="/opt/etc/xray/dat"
 DEST_LOG="/opt/var/log/xray"
 MARKER="/opt/etc/xray/light-bundle"
-MIN_FREE_KB=11000
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'WARN: %s\n' "$*" >&2; }
@@ -36,24 +35,37 @@ trap cleanup EXIT INT TERM
 [ "$(id -u 2>/dev/null)" = "0" ] || die "run this script as root (SSH into the router as root)"
 [ -d /opt/etc ] || die "Entware (/opt) not found"
 
-# This bundle carries only a mipsel Xray binary (Keenetic Giga / KN-1010 and similar).
+# Select the bundle for this router architecture.
 _arch=$(uname -m 2>/dev/null || echo "")
 case "$_arch" in
-    mips|mipsel|mipsle|mips32le) ;;
-    *) die "light Xray bundle is for mipsel only (detected: ${_arch:-unknown}); use standard XKeen for this router" ;;
+    mips|mipsel|mipsle|mips32le)
+        BUNDLE="light"
+        ARCH_LABEL="mipsel"
+        OPKG_ARCH="mipsel"
+        MIN_FREE_KB=11000
+        ;;
+    aarch64|arm64|arm64-v8a)
+        BUNDLE="light-arm64"
+        ARCH_LABEL="aarch64"
+        OPKG_ARCH="aarch64"
+        MIN_FREE_KB=13000
+        ;;
+    *)
+        die "light Xray bundle is for mipsel and aarch64 only (detected: ${_arch:-unknown}); use standard XKeen for this router"
+        ;;
 esac
 _opkg_arch=$(opkg print-architecture 2>/dev/null | awk '{print $2}' | tr '\n' ' ')
 case "$_opkg_arch" in
-    *mipsel*) ;;
-    *) die "light Xray bundle is for mipsel Entware only (detected: ${_opkg_arch:-unknown}); use standard XKeen for this router" ;;
+    *"$OPKG_ARCH"*) ;;
+    *) die "light Xray bundle is for ${ARCH_LABEL} Entware only (detected: ${_opkg_arch:-unknown}); use standard XKeen for this router" ;;
 esac
 
 find_repo() { # $1 = candidate repository root
     _cand="$1"
     [ -n "$_cand" ] \
-        && [ -f "$_cand/light/opt/sbin/xray" ] \
-        && [ -f "$_cand/light/opt/etc/init.d/S99xkeen" ] \
-        && [ -f "$_cand/light/opt/etc/xray/configs/04_outbounds.json" ] || return 1
+        && [ -f "$_cand/$BUNDLE/opt/sbin/xray" ] \
+        && [ -f "$_cand/$BUNDLE/opt/etc/init.d/S99xkeen" ] \
+        && [ -f "$_cand/$BUNDLE/opt/etc/xray/configs/04_outbounds.json" ] || return 1
     printf '%s' "$_cand"
 }
 
@@ -73,7 +85,7 @@ if [ -z "$SRC" ] && _f=$(find_repo "$(pwd)"); then SRC="$_f"; fi
 if [ -z "$SRC" ]; then
     # curl ... | sh: download the repository snapshot into RAM (/tmp).
     _url="${HX_REPO_TARBALL:-https://github.com/Crasheer/HRENAVIGATOR/archive/refs/heads/main.tar.gz}"
-    say "-- Downloading HRENAVIGATOR light Xray bundle..."
+    say "-- Downloading HRENAVIGATOR light Xray bundle (${ARCH_LABEL})..."
     TMP_SRC="/tmp/hrenvpn-xray-light.$$"
     rm -rf "$TMP_SRC" 2>/dev/null || true
     mkdir -p "$TMP_SRC" || die "cannot create temp directory $TMP_SRC"
@@ -92,10 +104,10 @@ if [ -z "$SRC" ]; then
         [ -d "$_d" ] || continue
         _f=$(find_repo "$_d") && SRC="$_f" && break
     done
-    [ -n "$SRC" ] || die "downloaded archive does not contain the light Xray bundle"
+    [ -n "$SRC" ] || die "downloaded archive does not contain the ${ARCH_LABEL} light Xray bundle"
 fi
 
-LIGHT="$SRC/light"
+LIGHT="$SRC/$BUNDLE"
 
 for _need in \
     "$LIGHT/opt/sbin/xray" \
@@ -141,7 +153,7 @@ install_if_missing() { # $1 source, $2 target, $3 mode
     [ -f "$2" ] || install_file "$1" "$2" "$3"
 }
 
-say "-- Installing Xray (UPX-packed, mipsel)..."
+say "-- Installing Xray (UPX-packed, ${ARCH_LABEL})..."
 install_file "$LIGHT/opt/sbin/xray" "$DEST_XRAY" 755
 
 say "-- Installing XKeen-compatible init and default configs..."
@@ -155,7 +167,7 @@ done
 if [ -f "$LIGHT/xray/LICENSE" ]; then
     install_if_missing "$LIGHT/xray/LICENSE" "/opt/etc/xray/LICENSE" 644
 fi
-printf '%s\n' 'HRENAVIGATOR light Xray bundle: Xray-core v26.12.22 linux/mipsel (UPX 5.3.1)' > "$MARKER.tmp" \
+printf '%s\n' "HRENAVIGATOR light Xray bundle: Xray-core v26.12.22 linux/${ARCH_LABEL} (UPX 5.3.1)" > "$MARKER.tmp" \
     && chmod 644 "$MARKER.tmp" && mv -f "$MARKER.tmp" "$MARKER"
 
 sh -n "$DEST_INIT" || die "syntax error in S99xkeen"
@@ -181,7 +193,7 @@ pidof xray >/dev/null 2>&1 || die "Xray did not start; see /opt/var/log/xray/err
 
 say ""
 say "== Done =="
-say "Xray:     $DEST_XRAY (Xray-core v26.12.22 mipsel, UPX; ~9.3 MB on flash)"
+say "Xray:     $DEST_XRAY (Xray-core v26.12.22 ${ARCH_LABEL}, UPX; $(du -k "$DEST_XRAY" 2>/dev/null | awk '{printf "%.1f", $1/1024}') MB on flash)"
 say "Service:  $DEST_INIT (XKeen-compatible, Redirect; ports 1181 and 127.0.0.1:1182)"
 say "Configs:  $DEST_CFG"
 say "Free:     $(df -Pk /opt 2>/dev/null | awk 'NR==2 {print $4 " KiB"}') in /opt"

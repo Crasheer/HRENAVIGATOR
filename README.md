@@ -80,6 +80,7 @@
 
 - Роутер Keenetic с установленным **Entware** в `/opt` и доступом по SSH под `root`.
 - **XKeen + Xray-core** — ставится первой командой ниже. Современный XKeen создаёт init `/opt/etc/init.d/S24xray`, старые версии и лёгкая сборка — `/opt/etc/init.d/S99xkeen`; панель поддерживает оба варианта.
+- **Лёгкая сборка Xray** — `install-xray.sh` поддерживает `mipsel` и `aarch64` (ARM64), автоматически выбирая `light/` или `light-arm64/`; см. раздел «Лёгкий вариант для mipsel и ARM64 (aarch64)».
 - Свободный LAN-порт (по умолчанию `8095`); вход проверяется через веб-интерфейс Keenetic (NDMS `/auth`, по умолчанию `http://192.168.1.1/auth`).
 - Для проверки и автообновления панели нужен доступ с роутера к GitHub (`raw.githubusercontent.com` и `github.com`). Без него установка и обычная работа панели продолжают работать, а проверка обновлений вернёт ошибку.
 - В `03_inbounds.json` XKeen должен быть inbound на порту `1181` (redirect/dokodemo-door); локальный SOCKS `127.0.0.1:1182` для health-check watchdog `install.sh` добавляет сам, если его нет (с резервной копией). Если порты отличаются, измените константы в `lib.sh` / `ops.sh` или переменную `HX_HEALTH_SOCKS_PORT`.
@@ -100,21 +101,22 @@ opkg install tar && curl -fsSL https://raw.githubusercontent.com/Skrill0/XKeen/m
 
 Если установщик XKeen завершился ошибкой `xkeen: not found`, значит в SSH-сессии нет `/opt/sbin` в `PATH`: запустите установку напрямую — `/opt/sbin/xkeen -i`.
 
-#### Лёгкий вариант для Giga / mipsel с малой внутренней памятью
+#### Лёгкий вариант для mipsel и ARM64 (aarch64) с малой внутренней памятью
 
-Если внутренний накопитель маленький (Keenetic Giga KN-1010: ~55 МБ) и полный XKeen не помещается, вместо шага 1 используйте лёгкую сборку Xray из этого репозитория:
+Если внутренний накопитель маленький (например, Keenetic Giga KN-1010: ~55 МБ) или нужна минимальная сборка Xray без GeoIP/GeoSite, вместо шага 1 используйте лёгкую сборку Xray из этого репозитория:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install-xray.sh | sh
 ```
 
-`install-xray.sh` ставит из репозитория:
+`install-xray.sh` сам определяет архитектуру роутера (`uname -m` + `opkg print-architecture`) и ставит из репозитория:
 
-- `Xray-core v26.12.22` для `mipsel`, сжатый UPX: ~9,3 МБ на флеше вместо ~34 МБ (при запуске распаковывается в ОЗУ, нужно ~40 МБ свободной RAM);
-- XKeen-совместимый init `/opt/etc/init.d/S99xkeen` (Redirect, порт 1181 и локальный SOCKS `127.0.0.1:1182`);
+- для **mipsel** — `light/`: `Xray-core v26.12.22` (`Xray-linux-mips32le`), UPX: ~9,3 МБ на флеше вместо ~34 МБ (при запуске распаковывается в ОЗУ, нужно ~40 МБ свободной RAM);
+- для **aarch64 / ARM64** — `light-arm64/`: `Xray-core v26.12.22` (`Xray-linux-arm64-v8a`), UPX: ~10,0 МБ на флеше вместо ~33 МБ;
+- XKeen-совместимый init `/opt/etc/init.d/S99xkeen` (Redirect, порт 1181 и локальный SOCKS `127.0.0.1:1182`, с `architecture="mipsel"` или `architecture="arm64-v8a"`);
 - чистые конфиги `/opt/etc/xray/configs/01..06` и списки `/opt/etc/xkeen/*.lst`, без GeoIP/GeoSite.
 
-Работает только на `mipsel` (Giga/KN-1010 и аналоги). Если XKeen/Xray уже установлен, скрипт откажется его перезаписывать (для осознанной перезаписи: `HX_LIGHT_FORCE=1`). После установки Xray выполните шаг 2 — `install.sh` панели.
+Нужно не менее ~11 МБ свободно в `/opt` для mipsel и ~13 МБ для aarch64. Если XKeen/Xray уже установлены, скрипт откажется их перезаписывать (для осознанной перезаписи: `HX_LIGHT_FORCE=1`). После установки Xray выполните шаг 2 — `install.sh` панели.
 
 ### 2. HRENAVIGATOR
 
@@ -490,6 +492,12 @@ HRENAVIGATOR/
 ├── VERSION
 ├── .gitignore
 ├── light/
+│   ├── opt/sbin/xray
+│   ├── opt/etc/init.d/S99xkeen
+│   ├── opt/etc/xray/configs/01_log.json … 06_policy.json
+│   ├── opt/etc/xkeen/*.lst
+│   └── xray/{LICENSE,README.md}
+├── light-arm64/
 │   ├── opt/sbin/xray
 │   ├── opt/etc/init.d/S99xkeen
 │   ├── opt/etc/xray/configs/01_log.json … 06_policy.json
