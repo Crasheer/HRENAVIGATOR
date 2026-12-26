@@ -88,10 +88,12 @@
 ### 1. Xray (XKeen)
 
 ```sh
-opkg install tar && curl -fsSL https://raw.githubusercontent.com/Skrill0/XKeen/main/install.sh | sh
+opkg install tar && curl -fsSL https://raw.githubusercontent.com/Skrill0/XKeen/main/install.sh | PATH="/opt/sbin:/opt/bin:$PATH" sh
 ```
 
 Это официальный установщик XKeen: скачивает `xkeen`, запускает `xkeen -i`, затем в меню выбирается установка XKeen + Xray (GeoIP/GeoSite — при необходимости). Если XKeen уже установлен, шаг можно пропустить.
+
+Если установщик XKeen завершился ошибкой `xkeen: not found`, значит в SSH-сессии нет `/opt/sbin` в `PATH`: запустите установку напрямую — `/opt/sbin/xkeen -i`.
 
 ### 2. HRENAVIGATOR
 
