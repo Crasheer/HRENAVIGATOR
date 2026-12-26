@@ -95,6 +95,22 @@ opkg install tar && curl -fsSL https://raw.githubusercontent.com/Skrill0/XKeen/m
 
 Если установщик XKeen завершился ошибкой `xkeen: not found`, значит в SSH-сессии нет `/opt/sbin` в `PATH`: запустите установку напрямую — `/opt/sbin/xkeen -i`.
 
+#### Лёгкий вариант для Giga / mipsel с малой внутренней памятью
+
+Если внутренний накопитель маленький (Keenetic Giga KN-1010: ~55 МБ) и полный XKeen не помещается, вместо шага 1 используйте лёгкую сборку Xray из этого репозитория:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install-xray.sh | sh
+```
+
+`install-xray.sh` ставит из репозитория:
+
+- `Xray-core v26.12.22` для `mipsel`, сжатый UPX: ~9,3 МБ на флеше вместо ~34 МБ (при запуске распаковывается в ОЗУ, нужно ~40 МБ свободной RAM);
+- XKeen-совместимый init `/opt/etc/init.d/S99xkeen` (Redirect, порт 1181 и локальный SOCKS `127.0.0.1:1182`);
+- чистые конфиги `/opt/etc/xray/configs/01..06` и списки `/opt/etc/xkeen/*.lst`, без GeoIP/GeoSite.
+
+Работает только на `mipsel` (Giga/KN-1010 и аналоги). Если XKeen/Xray уже установлен, скрипт откажется его перезаписывать (для осознанной перезаписи: `HX_LIGHT_FORCE=1`). После установки Xray выполните шаг 2 — `install.sh` панели.
+
 ### 2. HRENAVIGATOR
 
 ```sh
@@ -296,7 +312,7 @@ curl -sS -b /tmp/hx-cookies.txt "http://<LAN_IP>:8095/cgi-bin/api.sh/status"
 - Пинг в списке серверов — TCP connect-time до `host:port`, он не гарантирует доступность VLESS-параметров; для реальной проверки используйте `probe`.
 - При смене LAN-адреса или порта веб-интерфейса Keenetic проверьте `HX_NDM_AUTH_URL` в `lib.sh`.
 - Проверка и автообновление панели требуют доступа с роутера к GitHub. При недоступности GitHub обновление не устанавливается; статус ошибки виден в карточке «Обновление панели» и в `panel.log`.
-- Проект не содержит лицензии; код предоставляется как есть.
+- Бинарник Xray-core в `light/` распространяется под MPL-2.0 (см. `light/xray/LICENSE`); остальной код панели — без лицензии, как есть.
 
 ## Удаление и откат
 
@@ -363,9 +379,16 @@ crontab -l 2>/dev/null || cat /opt/var/spool/cron/crontabs/root
 ```text
 HRENAVIGATOR/
 ├── install.sh
+├── install-xray.sh
 ├── README.md
 ├── VERSION
 ├── .gitignore
+├── light/
+│   ├── opt/sbin/xray
+│   ├── opt/etc/init.d/S99xkeen
+│   ├── opt/etc/xray/configs/01_log.json … 06_policy.json
+│   ├── opt/etc/xkeen/*.lst
+│   └── xray/{LICENSE,README.md}
 └── router/opt/etc/
     ├── init.d/S99hrenvpn-xray
     └── hrenvpn-xray/
