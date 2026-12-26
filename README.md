@@ -39,7 +39,7 @@
   - **автообновление по расписанию** (1 / 3 / 6 / 12 / 24 часа, по умолчанию 6 часов) через cron-worker `update.sh auto`;
   - статус, ошибка и версии «от → до» сохраняются в `state.json` и показываются в интерфейсе.
 - **Диагностика**
-  - график скорости активного соединения: приоритетно счётчики нативного подключения Keenetic `Proxy0` (`Xray / Proxy0`), с откатом на uplink-интерфейс, если `Proxy0` ещё не создан;
+  - график скорости активного соединения: приоритетно точные счётчики Xray StatsService по VLESS-outbound’ам активного сервера/Auto (`Xray / туннель`, `/opt/etc/xray/configs/08_hx_metrics.json`); при недоступности метрик — счётчики WAN-интерфейса, в крайнем случае — `Proxy0`;
   - автоматическое создание и настройка `Proxy0` при установке с сохранением подключения провайдера основным (маршрутом по умолчанию); на роутерах, где ещё нет компонента NDMS `proxy`, он ставится один раз с перезагрузкой;
   - выбор uplink-интерфейса для Xray;
   - просмотр логов Xray и панели;
@@ -137,6 +137,7 @@ curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.
 - **не перезаписывает** `state.json`, `backups/` и пользовательские данные; на чистой установке создаёт начальный `state.json` с правами `600`;
 - один раз сохраняет копию штатного `04_outbounds.json` в `backups/04_outbounds.pre-install.json`;
 - если в `03_inbounds.json` нет локального SOCKS `127.0.0.1:1182`, добавляет его для watchdog (с бэкапом `backups/03_inbounds.pre-health-socks.json`, проверкой `xray run -test` и перезапуском XKeen; существующий inbound не трогается);
+- устанавливает `08_hx_metrics.json` (Xray StatsService на `127.0.0.1:10086`) для точного графика скорости туннеля, с проверкой конфигурации и перезапуском XKeen при изменении;
 - запускает `keendns-sync.sh` и `proxy0-setup.sh`: `keendns-sync.sh` исправляет KeenDNS upstream на LAN-адрес панели, `proxy0-setup.sh` создаёт/настраивает нативное подключение `Proxy0` (если в прошивке нет компонента NDMS `proxy`, он ставится один раз с перезагрузкой роутера; после перезагрузки cron завершает настройку);
 - добавляет в crontab `root` (без дублирования и без удаления других задач) строки для `ip-sync.sh`, `auto-select.sh`, `watchdog.sh`, `sub-refresh.sh`, `keendns-sync.sh`, `proxy0-setup.sh`, `update.sh auto`;
 - проверяет синтаксис lighttpd, shell-скриптов и PHP;
@@ -212,7 +213,7 @@ system configuration save
 
 ### Нативное подключение Proxy0 (Xray)
 
-Начиная с версии `1.0.2` установщик сам настраивает нативное подключение Keenetic `Proxy0`. Благодаря ему график панели показывает скорость **`Xray / Proxy0`**, а не соединение провайдера (uplink). Начиная с версии `1.0.5` **подключение провайдера остаётся основным (маршрутом по умолчанию)**: `Proxy0` получает приоритет ниже провайдера и используется для счётчиков/политик/резерва, а не перехватывает default route. Пока `Proxy0` отсутствует, график по-прежнему откатывается на счётчики uplink-интерфейса.
+Начиная с версии `1.0.2` установщик сам настраивает нативное подключение Keenetic `Proxy0`. В версиях `1.0.2–1.1.0` график панели показывал скорость **`Xray / Proxy0`**. Начиная с версии `1.2.0` график берёт точные счётчики Xray StatsService по VLESS-outbound’ам активного сервера или Auto (`Xray / туннель`): это работает и в XKeen Redirect-only, когда TCP-трафик LAN идёт в Xray через порт `1181` и не проходит через `Proxy0`. Если метрики Xray недоступны, график откатывается на счётчики WAN-интерфейса (`WAN / eth3`), а затем на `Proxy0`. Начиная с версии `1.0.5` **подключение провайдера остаётся основным (маршрутом по умолчанию)**: `Proxy0` получает приоритет ниже провайдера и используется для счётчиков/политик/резерва, а не перехватывает default route.
 
 Архитектура:
 
@@ -372,6 +373,7 @@ curl -sS -b /tmp/hx-cookies.txt "http://<LAN_IP>:8095/cgi-bin/api.sh/status"
 | `/opt/etc/hrenvpn-xray/state.json` | Состояние панели (`600`), подписки, серверы, настройки, статусы обновлений |
 | `/opt/etc/hrenvpn-xray/VERSION` | Текущая установленная версия панели |
 | `/opt/etc/hrenvpn-xray/backups/` | Копии `04_outbounds.json`, `07_hx_auto.json`, код-бэкапы установки (`700`) |
+| `/opt/etc/xray/configs/08_hx_metrics.json` | Метрики Xray StatsService (`127.0.0.1:10086`) для графика скорости туннеля |
 | `/opt/etc/hrenvpn-xray/panel.conf` | LAN-адрес, порт, заголовок |
 | `/opt/etc/hrenvpn-xray/lighttpd.conf.in` | Шаблон конфигурации lighttpd |
 | `/opt/etc/hrenvpn-xray/lighttpd.conf` | Сгенерированная конфигурация lighttpd |
@@ -420,6 +422,7 @@ rm -f /opt/etc/init.d/S99hrenvpn-xray
 # Вернуть штатный outbounds и удалить авто-конфиг (до удаления каталога панели)
 cp /opt/etc/hrenvpn-xray/backups/04_outbounds.pre-install.json /opt/etc/xray/configs/04_outbounds.json
 rm -f /opt/etc/xray/configs/07_hx_auto.json
+rm -f /opt/etc/xray/configs/08_hx_metrics.json
 
 # Если install.sh добавлял SOCKS 127.0.0.1:1182 для watchdog — вернуть исходный 03_inbounds.json
 if [ -f /opt/etc/hrenvpn-xray/backups/03_inbounds.pre-health-socks.json ]; then
@@ -452,7 +455,8 @@ netstat -tuln | grep -E ':8095|:1181'
 # Проверка конфигурации Xray
 /opt/sbin/xray run -test -confdir /opt/etc/xray/configs
 
-# Состояние Proxy0 (Xray) и счётчиков графика
+# Счётчики графика: Xray metrics (точные по туннелю) и Proxy0
+curl -s http://127.0.0.1:10086/debug/vars | jq '.stats.outbound'
 ndmc -c "show interface Proxy0"
 ndmc -c "show interface Proxy0 stat"
 cat /opt/etc/hrenvpn-xray/proxy0.uplink 2>/dev/null
@@ -480,7 +484,8 @@ crontab -l 2>/dev/null || cat /opt/var/spool/cron/crontabs/root
 - **`failed to build outbound handler for protocol vless` / `settings.vnext has been removed`** — установлена панель старше `1.0.9` с Xray-core 26.12.22. Обновите панель до `1.0.9` или новее: VLESS outbound’ы переведены на плоский формат `settings.address` / `settings.port` / `settings.id` (актуально для `mipsel`, включая Keenetic Giga, и для `aarch64`).
 - **`xkeen: not found` или отсутствует `/opt/etc/init.d/S99xkeen`** — установщик XKeen мог не скачать/распаковать архив. Скачайте `xkeen.tar` вручную в `/tmp`, распакуйте в `/opt/sbin` (`tar -xvf /tmp/xkeen.tar -C /opt/sbin --overwrite`) и запустите `/opt/sbin/xkeen -i`. В современных версиях XKeen init-скрипт называется `/opt/etc/init.d/S24xray`, а не `S99xkeen` — панель с версии `1.0.6` поддерживает оба.
 - **Автообновление панели не запускается** — проверьте строку `update.sh auto` в crontab, `enabled` в `.app_update` и записи `app-update` в `panel.log`.
-- **График показывает `Uplink / eth3` вместо `Xray / Proxy0`** — интерфейс `Proxy0` ещё не создан или не поднят. Проверьте `tail -n 50 /opt/var/log/hrenvpn-xray/panel.log`, `crontab -l`, `ndmc -c "show interface Proxy0"` и `cat /opt/etc/hrenvpn-xray/proxy0.uplink`. Запустите `/opt/etc/hrenvpn-xray/proxy0-setup.sh` вручную. Если в `/rci/show/version` нет компонента `proxy`, скрипт сам поставит его и перезагрузит роутер один раз; после загрузки настройка завершится автоматически.
+- **График показывает `WAN / eth3` вместо `Xray / туннель`** — Xray metrics не запущены (`08_hx_metrics.json` отсутствует, конфиг не прошёл проверку или порт `10086` занят). Проверьте `curl -s http://127.0.0.1:10086/debug/vars`, `ls -l /opt/etc/xray/configs/08_hx_metrics.json`, `tail -n 50 /opt/var/log/xray/error.log`. Переустановите панель (`install.sh`) или создайте файл из `xray-metrics.json` и перезапустите XKeen. В режиме XKeen Redirect-only счётчики `Proxy0` могут не расти — график с версии `1.2.0` использует Xray StatsService, а не `Proxy0`.
+- **График показывает `Xray / Proxy0` и нулевую скорость** — установлена версия старше `1.2.0`; обновите панель до `1.2.0`, чтобы включить Xray metrics и точные счётчики VLESS-outbound’ов.
 - **`unsupported interface type: "Proxy"` при создании `Proxy0`** — в прошивке не установлен NDMS-компонент `proxy`. Установите его через `ndmc -c "components install proxy"` и `ndmc -c "components commit"` (роутер перезагрузится) либо дождитесь, пока это сделает `proxy0-setup.sh`.
 - **После включения `Proxy0` пропал KeenDNS / управляющий WireGuard** — проверьте, что добавлены bypass-маршруты через WAN для NDNS cloud peers и endpoints `Wireguard*` (`ndmc -c "show running-config" | grep -E '^ip route|endpoint'`), а outbounds Xray привязаны к существующему WAN netdev (`sockopt.interface`). Если пропал доступ именно по IP WireGuard-интерфейса (например, `11.8.1.7`), проверьте `/opt/etc/xkeen/ip_exclude.lst`: публичный адрес туннеля и его подсеть должны быть в списке исключений XKeen; `proxy0-setup.sh` добавляет их сам и перезапускает XKeen.
 - **Подключение провайдера не основное / `Proxy0` стал default route** — приоритет `Proxy0` (`ip global`) должен быть ниже приоритета провайдера: например, провайдер `700` → `Proxy0` `699`, или провайдер `65517` → `Proxy0` `65501`. Установите приоритет в веб-интерфейсе Keenetic («Приоритеты подключений») или в CLI (`interface GigabitEthernet1 ip global 65517`), затем `system configuration save`. `proxy0-setup.sh` сам понижает приоритет `Proxy0` при создании и не трогает корректно настроенный существующий приоритет.
@@ -519,6 +524,7 @@ HRENAVIGATOR/
         ├── update.sh
         ├── keendns-sync.sh
         ├── proxy0-setup.sh
+        ├── xray-metrics.json
         ├── ndm_auth.php
         ├── vless_parse.awk
         ├── panel.conf

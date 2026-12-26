@@ -183,6 +183,53 @@ ensure_health_socks_inbound() {
     fi
 }
 
+# Enable Xray StatsService metrics on loopback for the live traffic graph.
+# The config is merged with 06_policy.json by Xray's confdir loader; outgoing
+# VLESS counters make the graph show real tunnel speed in XKeen Redirect mode.
+ensure_xray_metrics() {
+    _src="$PKG/xray-metrics.json"
+    _dst="$XRAY_CFG/08_hx_metrics.json"
+    [ -f "$_src" ] || { warn "xray-metrics.json not found in package"; return 0; }
+    if [ -f "$_dst" ] && [ "$(cat "$_src" 2>/dev/null)" = "$(cat "$_dst" 2>/dev/null)" ]; then
+        return 0
+    fi
+    if [ ! -f "$_dst" ] && netstat -tuln 2>/dev/null | grep -q ":10086 "; then
+        warn "port 10086 is already in use; Xray metrics was not enabled (traffic graph will use WAN counters)"
+        return 0
+    fi
+    _bak="$DEST/backups/08_hx_metrics.pre-install.json"
+    if [ -f "$_dst" ] && [ ! -f "$_bak" ]; then
+        cp -p "$_dst" "$_bak" 2>/dev/null || true
+        chmod 600 "$_bak" 2>/dev/null || true
+    fi
+    _old="$XRAY_CFG/.08_hx_metrics.old.$$"
+    rm -f "$_old" 2>/dev/null || true
+    if [ -f "$_dst" ]; then
+        cp -p "$_dst" "$_old" 2>/dev/null || true
+    fi
+    _tmp="$XRAY_CFG/.08_hx_metrics.new.$$"
+    if ! cp "$_src" "$_tmp" 2>/dev/null || ! chmod 644 "$_tmp" 2>/dev/null || ! mv -f "$_tmp" "$_dst" 2>/dev/null; then
+        rm -f "$_tmp" "$_old" 2>/dev/null || true
+        warn "cannot install 08_hx_metrics.json; traffic graph will use WAN counters"
+        return 0
+    fi
+    if ! "$XRAY_BIN" run -test -confdir "$XRAY_CFG" >/dev/null 2>&1; then
+        if [ -f "$_old" ]; then
+            mv -f "$_old" "$_dst" 2>/dev/null || true
+        else
+            rm -f "$_dst" 2>/dev/null || true
+        fi
+        rm -f "$_old" 2>/dev/null || true
+        warn "Xray config test failed after enabling metrics; 08_hx_metrics.json restored"
+        return 0
+    fi
+    rm -f "$_old" 2>/dev/null || true
+    say "-- Enabled Xray metrics on 127.0.0.1:10086 for the live traffic graph"
+    if [ -x "$XKEEN_INIT" ]; then
+        "$XKEEN_INIT" restart >/dev/null 2>&1 || warn "cannot restart XKeen; restart it manually to activate Xray metrics"
+    fi
+}
+
 validate_ipv4() {
     _vip="$1"
     case "$_vip" in
@@ -210,7 +257,7 @@ INIT_SRC="$SRC/router/opt/etc/init.d/S99hrenvpn-xray"
 VER_SRC="$SRC/VERSION"
 
 for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh update.sh keendns-sync.sh proxy0-setup.sh \
-         ndm_auth.php vless_parse.awk panel.conf lighttpd.conf.in; do
+         ndm_auth.php vless_parse.awk panel.conf lighttpd.conf.in xray-metrics.json; do
     [ -f "$PKG/$f" ] || die "missing package file: router/opt/etc/hrenvpn-xray/$f"
 done
 [ -f "$PKG/cgi-bin/api.sh" ] || die "missing package file: cgi-bin/api.sh"
@@ -278,6 +325,7 @@ done
 [ -f "$CRON_FILE" ] && cp -p "$CRON_FILE" "$BACKUP_DIR/crontab-root.before" 2>/dev/null || true
 [ -f "$DEST/backups/04_outbounds.pre-install.json" ] && cp -p "$DEST/backups/04_outbounds.pre-install.json" "$BACKUP_DIR/04_outbounds.pre-install.json" 2>/dev/null || true
 [ -f "$XRAY_CFG/03_inbounds.json" ] && cp -p "$XRAY_CFG/03_inbounds.json" "$BACKUP_DIR/03_inbounds.json" 2>/dev/null || true
+[ -f "$XRAY_CFG/08_hx_metrics.json" ] && cp -p "$XRAY_CFG/08_hx_metrics.json" "$BACKUP_DIR/08_hx_metrics.json" 2>/dev/null || true
 HX_BACKUP_READY=1
 say "-- Backup: $BACKUP_DIR"
 
@@ -333,6 +381,8 @@ fi
 
 # Watchdog health check needs local SOCKS; add it once if the XKeen config lacks it.
 ensure_health_socks_inbound
+# Live traffic graph uses Xray outbound counters (metrics on loopback).
+ensure_xray_metrics
 
 # Drop legacy local credentials from older panel versions.
 if [ -f "$DEST/auth.conf" ] || [ -f "$DEST/initial-password.txt" ]; then

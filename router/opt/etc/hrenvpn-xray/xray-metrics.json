@@ -1,0 +1,14 @@
+{
+  "stats": {},
+  "metrics": {
+    "listen": "127.0.0.1:10086"
+  },
+  "policy": {
+    "system": {
+      "statsInboundUplink": true,
+      "statsInboundDownlink": true,
+      "statsOutboundUplink": true,
+      "statsOutboundDownlink": true
+    }
+  }
+}

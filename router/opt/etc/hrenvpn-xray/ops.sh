@@ -1832,6 +1832,7 @@ hx_tail_log() { # $1 file $2 lines
 # ---------------------------------------------------------------- traffic (online speed)
 
 HX_TRAFFIC_SAMPLE="$HX_RUN/traffic.sample"
+HX_METRICS_URL="http://127.0.0.1:10086/debug/vars"
 
 hx_traffic_iface() { # active uplink netdev for the Xray connection
     _if=$(hx_uplink_iface)
@@ -1845,11 +1846,54 @@ hx_traffic_iface() { # active uplink netdev for the Xray connection
     printf '%s' "$_if"
 }
 
+hx_traffic_metrics() { # echoes "downlink uplink" of active Xray VLESS outbounds, or returns 1
+    _tm=$(curl -sS --connect-timeout 1 --max-time 2 "$HX_METRICS_URL" 2>/dev/null) || return 1
+    [ -n "$_tm" ] || return 1
+    _tm_tags=$(jq -r '[.outbounds[]? | select((.protocol // "") == "vless") | (.tag // "") | select(. != "")] | join(",")' "$HX_OUTBOUNDS" 2>/dev/null)
+    [ -n "$_tm_tags" ] || _tm_tags="proxy"
+    _tm_vals=$(printf '%s' "$_tm" | jq -r --arg tags "$_tm_tags" '
+        ($tags | split(",") | map(select(. != ""))) as $t |
+        (.stats.outbound // {}) as $o |
+        reduce $t[] as $tag ({d:0, u:0};
+            .d += (($o[$tag].downlink // 0) | tonumber) |
+            .u += (($o[$tag].uplink // 0) | tonumber)
+        ) | "\(.d) \(.u)"
+    ' 2>/dev/null) || return 1
+    _tm_d=$(printf '%s' "$_tm_vals" | awk '{print $1}')
+    _tm_u=$(printf '%s' "$_tm_vals" | awk '{print $2}')
+    case "$_tm_d" in ''|*[!0-9]*) return 1 ;; esac
+    case "$_tm_u" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s %s\n' "$_tm_d" "$_tm_u"
+}
+
 hx_traffic_read() { # echoes "source iface rx tx rxspeed txspeed label" or returns 1
-    # Prefer the native NDMS Proxy0 interface: it carries exactly the Xray
-    # traffic of the active connection, including every proxied client.
-    # rxspeed/txspeed are NDMS's own smoothed rates in bit/s — the same values
-    # the Keenetic app displays; '-' means unavailable (use counter delta).
+    # 1) Xray StatsService metrics: exact tunnel bytes per active VLESS outbound
+    #    (including all Auto balancer outbounds). Works in XKeen Redirect mode,
+    #    where LAN TCP traffic enters Xray port 1181 directly and never passes
+    #    through the NDMS Proxy0 interface.
+    _m=$(hx_traffic_metrics) || _m=""
+    if [ -n "$_m" ]; then
+        set -- $_m
+        printf 'metrics xray %s %s - - Xray / туннель\n' "$1" "$2"
+        return 0
+    fi
+    # 2) Fallback: kernel counters of the WAN uplink. Xray outbounds are bound
+    #    to this netdev (sockopt.interface), so tunnel traffic always shows up
+    #    here even when metrics are unavailable.
+    _if=$(hx_traffic_iface) || _if=""
+    if [ -n "$_if" ]; then
+        _rx=$(cat "/sys/class/net/$_if/statistics/rx_bytes" 2>/dev/null)
+        _tx=$(cat "/sys/class/net/$_if/statistics/tx_bytes" 2>/dev/null)
+        case "$_rx" in ''|*[!0-9]*) _rx="" ;; esac
+        case "$_tx" in ''|*[!0-9]*) _tx="" ;; esac
+        if [ -n "$_rx" ] && [ -n "$_tx" ]; then
+            printf 'iface %s %s %s - - WAN / %s\n' "$_if" "$_rx" "$_tx" "$_if"
+            return 0
+        fi
+    fi
+    # 3) Last resort: native NDMS Proxy0 counters. They only count traffic
+    #    explicitly routed through Proxy0 and can stay stale with XKeen
+    #    Redirect-only routing.
     _p=$(hx_ndmc -c "show interface Proxy0 stat" 2>/dev/null) || _p=""
     if [ -n "$_p" ]; then
         _rx=$(printf '%s\n' "$_p" | awk '/rxbytes:/ { print $2; exit }')
@@ -1865,13 +1909,7 @@ hx_traffic_read() { # echoes "source iface rx tx rxspeed txspeed label" or retur
             return 0
         fi
     fi
-    # Fallback: kernel counters of the configured uplink (or default route).
-    _if=$(hx_traffic_iface) || return 1
-    _rx=$(cat "/sys/class/net/$_if/statistics/rx_bytes" 2>/dev/null)
-    _tx=$(cat "/sys/class/net/$_if/statistics/tx_bytes" 2>/dev/null)
-    case "$_rx" in ''|*[!0-9]*) return 1 ;; esac
-    case "$_tx" in ''|*[!0-9]*) return 1 ;; esac
-    printf 'iface %s %s %s - - Uplink / %s\n' "$_if" "$_rx" "$_tx" "$_if"
+    return 1
 }
 
 hx_traffic_json() { # online counters + rates (bytes/s), cached between calls
@@ -1918,9 +1956,12 @@ hx_traffic_json() { # online counters + rates (bytes/s), cached between calls
     case "$_rs" in ''|*[!0-9]*) _rs="" ;; esac
     case "$_ts" in ''|*[!0-9]*) _ts="" ;; esac
     if [ "$_src" = "proxy0" ] && [ -n "$_rs" ] && [ -n "$_ts" ]; then
-        # Use NDMS native smoothed speed (bit/s -> bytes/s for the API/frontend).
-        set -- $(awk -v r="$_rs" -v t="$_ts" 'BEGIN { printf "%.0f %.0f", r / 8, t / 8 }')
-        _rxb=$1; _txb=$2
+        # Use NDMS native smoothed speed only when it reports non-zero values;
+        # otherwise keep the counter delta computed above.
+        if [ "$_rs" != "0" ] || [ "$_ts" != "0" ]; then
+            set -- $(awk -v r="$_rs" -v t="$_ts" 'BEGIN { printf "%.0f %.0f", r / 8, t / 8 }')
+            _rxb=$1; _txb=$2
+        fi
     fi
 
     umask 077
