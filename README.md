@@ -39,7 +39,8 @@
   - **автообновление по расписанию** (1 / 3 / 6 / 12 / 24 часа, по умолчанию 6 часов) через cron-worker `update.sh auto`;
   - статус, ошибка и версии «от → до» сохраняются в `state.json` и показываются в интерфейсе.
 - **Диагностика**
-  - график скорости активного соединения (счётчики `Proxy0` или uplink-интерфейса);
+  - график скорости активного соединения: приоритетно счётчики нативного подключения Keenetic `Proxy0` (`Xray / Proxy0`), с откатом на uplink-интерфейс, если `Proxy0` ещё не создан;
+  - автоматическое создание и настройка `Proxy0` при установке (на роутерах, где ещё нет компонента NDMS `proxy`, он ставится один раз с перезагрузкой);
   - выбор uplink-интерфейса для Xray;
   - просмотр логов Xray и панели;
   - статус памяти, диска, uptime, PID Xray, портов.
@@ -58,12 +59,14 @@
   - `04_outbounds.json` — outbounds `proxy`, `direct`, `block`;
   - `07_hx_auto.json` — дополнительный файл с `routing` / `burstObservatory` / `observatory` для авто-профилей (создаётся и удаляется панелью).
 - Перед применением конфигурация проверяется `xray run -test -confdir <tmp>`. При ошибке изменения откатываются; перед изменением создаётся резервная копия в `/opt/etc/hrenvpn-xray/backups/`.
+- Xray outbounds привязываются к реальному сетевому интерфейсу WAN (`sockopt.interface`). Это не даёт собственному трафику Xray уйти в `Proxy0` и зациклиться, когда `Proxy0` становится маршрутом по умолчанию. `proxy0-setup.sh` также исправляет устаревшее/несуществующее имя интерфейса в `state.json` (например, `eth4` → фактический `eth3`).
 - Фоновые задачи запускаются из cron:
   - `ip-sync.sh` — сверка закреплённого IPv4 активного сервера с текущей DNS A-записью (каждые 2 минуты);
   - `auto-select.sh` — плановый тест скорости и выбор сервера (не чаще раза в 3 часа при включённом автовыборе; внеочередной запуск — при failover);
   - `watchdog.sh` — проверка доступности туннеля (цикл с интервалом 30 секунд, запускается из cron как singleton);
   - `sub-refresh.sh` — автообновление подписок по расписанию (проверка каждую минуту, фактическое обновление — когда наступил срок или запрошен запуск);
   - `keendns-sync.sh` — автоисправление KeenDNS-прокси: если опубликованный сервис (`ip http proxy`) указывает upstream на loopback (`127.0.0.1:<порт панели>`), он переписывается на `HX_LISTEN_IP:<порт панели>` и конфигурация сохраняется (иначе KeenDNS отдаёт `502 Bad Gateway`);
+  - `proxy0-setup.sh` — автосоздание/настройка нативного подключения `Proxy0` (`Xray`, SOCKS5 `127.0.0.1:1182`, приоритет `65501`), установка недостающего NDMS-компонента `proxy` (одна перезагрузка), статические bypass-маршруты для KeenDNS/NDNS и WireGuard endpoints через WAN, привязка outbounds Xray к WAN и восстановление IPv4-слоя `Proxy0` после сбоя (см. раздел «Нативное подключение Proxy0 (Xray)»);
   - `update.sh auto` — автообновление панели (cron каждые 10 минут; проверяет срок по `.app_update.interval`, сверяет `VERSION` с GitHub и при наличии новой версии устанавливает её).
 - Ручное и автоматическое обновление подписок используют общий lock `/tmp/hrenvpn-xray/sub-refresh.lock`; при занятом lock ручной API возвращает `409 Conflict`.
 - Самообновление использует отдельный lock `/tmp/hrenvpn-xray/app-update.lock` (устаревает через 900 секунд); ручной `update/run` и `update/check` при занятом lock возвращают `409 Conflict`.
@@ -129,7 +132,8 @@ curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.
 - **не перезаписывает** `state.json`, `backups/` и пользовательские данные; на чистой установке создаёт начальный `state.json` с правами `600`;
 - один раз сохраняет копию штатного `04_outbounds.json` в `backups/04_outbounds.pre-install.json`;
 - если в `03_inbounds.json` нет локального SOCKS `127.0.0.1:1182`, добавляет его для watchdog (с бэкапом `backups/03_inbounds.pre-health-socks.json`, проверкой `xray run -test` и перезапуском XKeen; существующий inbound не трогается);
-- добавляет в crontab `root` (без дублирования и без удаления других задач) строки для `ip-sync.sh`, `auto-select.sh`, `watchdog.sh`, `sub-refresh.sh`, `keendns-sync.sh`, `update.sh auto`;
+- запускает `keendns-sync.sh` и `proxy0-setup.sh`: `keendns-sync.sh` исправляет KeenDNS upstream на LAN-адрес панели, `proxy0-setup.sh` создаёт/настраивает нативное подключение `Proxy0` (если в прошивке нет компонента NDMS `proxy`, он ставится один раз с перезагрузкой роутера; после перезагрузки cron завершает настройку);
+- добавляет в crontab `root` (без дублирования и без удаления других задач) строки для `ip-sync.sh`, `auto-select.sh`, `watchdog.sh`, `sub-refresh.sh`, `keendns-sync.sh`, `proxy0-setup.sh`, `update.sh auto`;
 - проверяет синтаксис lighttpd, shell-скриптов и PHP;
 - перезапускает только экземпляр панели `S99hrenvpn-xray`.
 
@@ -200,6 +204,58 @@ system configuration save
 Проверить настройку: `GET /rci/show/ip/http/proxy/hvp` (должно быть `"upstream": "192.168.1.1:8095"`).
 
 Публикация через KeenDNS открывает панель из интернета по HTTPS. Вход по-прежнему требует логин и пароль Keenetic (NDMS), действует ограничение попыток входа; используйте надёжный пароль и закрывайте публикацию, если удалённый доступ не нужен.
+
+### Нативное подключение Proxy0 (Xray)
+
+Начиная с версии `1.0.2` установщик сам настраивает нативное подключение Keenetic `Proxy0`, как на домашнем роутере. Благодаря ему график панели показывает скорость **`Xray / Proxy0`**, а не соединение провайдера (uplink). Пока `Proxy0` отсутствует, график по-прежнему откатывается на счётчики uplink-интерфейса.
+
+Архитектура:
+
+- Xray слушает локальный SOCKS5 `127.0.0.1:1182` (inbound `socks-in` в `03_inbounds.json`);
+- в NDMS создаётся интерфейс `Proxy0`, который передаёт весь маршрутизируемый через него трафик в этот SOCKS5 и становится маршрутом по умолчанию:
+
+```text
+interface Proxy0
+    description Xray
+    security-level public
+    ip global 65501
+    proxy protocol socks5
+    proxy upstream 127.0.0.1 1182
+    up
+```
+
+Что делает `proxy0-setup.sh` (запускается `install.sh` и cron каждую минуту):
+
+1. Если интерфейса `Proxy0` ещё нет, проверяет наличие NDMS-компонента `proxy` в `/rci/show/version`. Когда компонента нет, скрипт один раз ставит его в очередь (`components install proxy`) и запускает `components commit` — роутер перезагружается. После загрузки cron (или повторный запуск `install.sh`) продолжает настройку. При неудаче попытка повторяется не чаще раза в 6 часов, поэтому цикл перезагрузок исключён.
+2. Определяет WAN-интерфейс NDMS и соответствующий ему Linux netdev (например, `GigabitEthernet1` / `eth3`) и сохраняет его в `/opt/etc/hrenvpn-xray/proxy0.uplink`.
+3. До включения `Proxy0` добавляет статические host-маршруты через WAN для KeenDNS/NDNS cloud peers (`31.135.14.238`, `178.250.154.58`, `95.213.212.50`, `185.162.93.70`, `87.228.71.67`, `5.35.2.42`, а также актуальных `target-remote` из `/rci/show/ndns`) и endpoints всех интерфейсов `Wireguard*`. Это сохраняет доступ к KeenDNS и управляющим VPN-туннелям, когда `Proxy0` становится маршрутом по умолчанию.
+4. Проверяет `.uplink_iface` в `state.json`: пустое или несуществующее имя netdev (например, `eth4`) заменяется на фактический WAN netdev; панель использует его для `sockopt.interface` в outbounds Xray. Уже сформированные outbounds в `04_outbounds.json` также привязываются к WAN netdev, чтобы собственные соединения Xray не зацикливались через `Proxy0` (с резервной копией `backups/04_outbounds.pre-proxy0.json`, проверкой `xray run -test` и перезапуском XKeen при изменении).
+5. Создаёт и идемпотентно настраивает `Proxy0` только при необходимости, включает его и сохраняет конфигурацию (`system configuration save`). Если `Proxy0` link-up, но IPv4-слой остался `disabled` (известная ошибка NDMS 5.2), скрипт перезапускает интерфейс с удалением зависшего `172.20.12.1/32` с туннельного netdev.
+
+Проверить состояние:
+
+```sh
+ndmc -c "show interface Proxy0"
+ndmc -c "show interface Proxy0 stat"
+ndmc -c "show running-config" | grep -A8 '^interface Proxy0'
+cat /opt/etc/hrenvpn-xray/proxy0.uplink
+tail -n 50 /opt/var/log/hrenvpn-xray/panel.log
+```
+
+Ожидаемо: `state: up`, `link: up`, `defaultgw: true`, `address: 172.20.12.1`, в `panel.log` есть записи `proxy0 setup: ...`, а `GET /cgi-bin/api.sh/traffic` возвращает `"source":"proxy0"`, `"iface":"Proxy0"` и подпись `Xray / Proxy0`.
+
+Если нужно пересоздать/проверить настройку вручную (компонент `proxy` уже установлен):
+
+```sh
+/opt/etc/hrenvpn-xray/proxy0-setup.sh
+```
+
+Для отключения `Proxy0` вручную используйте в CLI Keenetic:
+
+```text
+interface Proxy0 down
+system configuration save
+```
 
 ### Основные параметры `lib.sh`
 
@@ -311,6 +367,9 @@ curl -sS -b /tmp/hx-cookies.txt "http://<LAN_IP>:8095/cgi-bin/api.sh/status"
 | `/opt/etc/hrenvpn-xray/lighttpd.conf.in` | Шаблон конфигурации lighttpd |
 | `/opt/etc/hrenvpn-xray/lighttpd.conf` | Сгенерированная конфигурация lighttpd |
 | `/opt/etc/hrenvpn-xray/update.sh` | Фоновый worker самообновления панели |
+| `/opt/etc/hrenvpn-xray/proxy0-setup.sh` | Автосоздание/настройка подключения `Proxy0` (Xray), bypass-маршрутов и привязки outbounds к WAN |
+| `/opt/etc/hrenvpn-xray/proxy0.uplink` | Сохранённый WAN-uplink для `Proxy0`: `<NDMS-интерфейс> <netdev>` (`600`) |
+| `/opt/etc/hrenvpn-xray/proxy0.ready` | Маркер успешной первичной настройки `Proxy0` (`600`) |
 | `/opt/etc/hrenvpn-xray/keendns-sync.sh` | Автоисправление KeenDNS upstream на LAN-адрес панели |
 | `/opt/etc/init.d/S99hrenvpn-xray` | Управление экземпляром панели |
 | `/opt/var/log/hrenvpn-xray/panel.log` | Журнал действий и фоновых задач |
@@ -365,7 +424,8 @@ fi
 rm -rf /opt/etc/hrenvpn-xray /opt/var/log/hrenvpn-xray /tmp/hrenvpn-xray
 
 # Убрать cron-строки панели из /opt/var/spool/cron/crontabs/root
-# (ip-sync.sh, auto-select.sh, watchdog.sh, sub-refresh.sh, update.sh) и перезапустить cron:
+# (ip-sync.sh, auto-select.sh, watchdog.sh, sub-refresh.sh, keendns-sync.sh,
+#  proxy0-setup.sh, update.sh) и перезапустить cron:
 # /opt/etc/init.d/S05crond restart
 ```
 
@@ -382,6 +442,11 @@ netstat -tuln | grep -E ':8095|:1181'
 
 # Проверка конфигурации Xray
 /opt/sbin/xray run -test -confdir /opt/etc/xray/configs
+
+# Состояние Proxy0 (Xray) и счётчиков графика
+ndmc -c "show interface Proxy0"
+ndmc -c "show interface Proxy0 stat"
+cat /opt/etc/hrenvpn-xray/proxy0.uplink 2>/dev/null
 
 # Логи панели и фоновых задач
 tail -n 100 /opt/var/log/hrenvpn-xray/panel.log
@@ -402,6 +467,10 @@ crontab -l 2>/dev/null || cat /opt/var/spool/cron/crontabs/root
 - **Не удалось проверить обновления панели (`502`)** — нет доступа к `raw.githubusercontent.com` с роутера; проверьте DNS/маршрут и повторите.
 - **Обновление панели зависло / `409`** — уже выполняется другой worker; lock `/tmp/hrenvpn-xray/app-update.lock` устаревает через 900 секунд, после этого обновление можно повторить.
 - **Автообновление панели не запускается** — проверьте строку `update.sh auto` в crontab, `enabled` в `.app_update` и записи `app-update` в `panel.log`.
+- **График показывает `Uplink / eth3` вместо `Xray / Proxy0`** — интерфейс `Proxy0` ещё не создан или не поднят. Проверьте `tail -n 50 /opt/var/log/hrenvpn-xray/panel.log`, `crontab -l`, `ndmc -c "show interface Proxy0"` и `cat /opt/etc/hrenvpn-xray/proxy0.uplink`. Запустите `/opt/etc/hrenvpn-xray/proxy0-setup.sh` вручную. Если в `/rci/show/version` нет компонента `proxy`, скрипт сам поставит его и перезагрузит роутер один раз; после загрузки настройка завершится автоматически.
+- **`unsupported interface type: "Proxy"` при создании `Proxy0`** — в прошивке не установлен NDMS-компонент `proxy`. Установите его через `ndmc -c "components install proxy"` и `ndmc -c "components commit"` (роутер перезагрузится) либо дождитесь, пока это сделает `proxy0-setup.sh`.
+- **После включения `Proxy0` пропал KeenDNS / управляющий WireGuard** — проверьте, что добавлены bypass-маршруты через WAN для NDNS cloud peers и endpoints `Wireguard*` (`ndmc -c "show running-config" | grep -E '^ip route|endpoint'`), а outbounds Xray привязаны к существующему WAN netdev (`sockopt.interface`). `Proxy0` имеет приоритет `65501` и становится маршрутом по умолчанию.
+- **`Proxy0` есть, но IPv4-слой `disabled` (NDMS 5.2)** — запустите `/opt/etc/hrenvpn-xray/proxy0-setup.sh` (сам выполнит down/up с удалением `172.20.12.1/32` с туннельного netdev) или повторите вручную: `interface Proxy0 down`, `ip addr del 172.20.12.1/32 dev <tunnel-netdev>`, `interface Proxy0 up`.
 
 ## Структура репозитория
 
@@ -429,6 +498,7 @@ HRENAVIGATOR/
         ├── sub-refresh.sh
         ├── update.sh
         ├── keendns-sync.sh
+        ├── proxy0-setup.sh
         ├── ndm_auth.php
         ├── vless_parse.awk
         ├── panel.conf

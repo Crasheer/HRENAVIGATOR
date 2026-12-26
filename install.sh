@@ -209,7 +209,7 @@ PKG="$SRC/router/opt/etc/hrenvpn-xray"
 INIT_SRC="$SRC/router/opt/etc/init.d/S99hrenvpn-xray"
 VER_SRC="$SRC/VERSION"
 
-for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh update.sh keendns-sync.sh \
+for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh update.sh keendns-sync.sh proxy0-setup.sh \
          ndm_auth.php vless_parse.awk panel.conf lighttpd.conf.in; do
     [ -f "$PKG/$f" ] || die "missing package file: router/opt/etc/hrenvpn-xray/$f"
 done
@@ -257,7 +257,7 @@ BACKUP_DIR="$DEST/backups/install-$STAMP"
 [ -d "$BACKUP_DIR" ] && BACKUP_DIR="$BACKUP_DIR-$$"
 mkdir -p "$BACKUP_DIR" || die "cannot create backup directory"
 chmod 700 "$BACKUP_DIR"
-for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh update.sh keendns-sync.sh VERSION \
+for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh update.sh keendns-sync.sh proxy0-setup.sh VERSION \
          ndm_auth.php vless_parse.awk panel.conf lighttpd.conf.in lighttpd.conf; do
     [ -f "$DEST/$f" ] && cp -p "$DEST/$f" "$BACKUP_DIR/$f" 2>/dev/null || true
 done
@@ -280,7 +280,7 @@ install_file() { # $1 source, $2 target, $3 mode
 }
 
 # Services and helpers. state.json and backups are never overwritten.
-for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh update.sh keendns-sync.sh; do
+for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh update.sh keendns-sync.sh proxy0-setup.sh; do
     install_file "$PKG/$f" "$DEST/$f" 755
 done
 install_file "$VER_SRC" "$DEST/VERSION" 644
@@ -353,12 +353,13 @@ add_cron "* * * * *" "/opt/etc/hrenvpn-xray/auto-select.sh"
 add_cron "* * * * *" "/opt/etc/hrenvpn-xray/watchdog.sh"
 add_cron "* * * * *" "/opt/etc/hrenvpn-xray/sub-refresh.sh"
 add_cron "* * * * *" "/opt/etc/hrenvpn-xray/keendns-sync.sh"
+add_cron "* * * * *" "/opt/etc/hrenvpn-xray/proxy0-setup.sh"
 add_cron "*/10 * * * *" "/opt/etc/hrenvpn-xray/update.sh auto"
 chmod 600 "$CRON_FILE"
 
 say "-- Syntax checks"
 "$LIGHTTPD" -tt -f "$DEST/lighttpd.conf" >/dev/null 2>&1 || die "lighttpd.conf failed validation"
-for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh update.sh keendns-sync.sh; do
+for f in lib.sh ops.sh auto-select.sh watchdog.sh ip-sync.sh sub-refresh.sh update.sh keendns-sync.sh proxy0-setup.sh; do
     sh -n "$DEST/$f" || die "syntax error in $f"
 done
 sh -n "$DEST/cgi-bin/api.sh" || die "syntax error in api.sh"
@@ -378,11 +379,16 @@ fi
 # Fix KeenDNS proxies that point to loopback instead of the panel's LAN address.
 "$DEST/keendns-sync.sh" >/dev/null 2>&1 || true
 
+# Ensure native Keenetic Proxy0 (Xray -> 127.0.0.1:1182) is configured.
+# If the NDMS "proxy" component is missing, it is queued and installed with a
+# single reboot; the cron job finishes Proxy0 setup after the reboot.
+"$DEST/proxy0-setup.sh" >/dev/null 2>&1 || true
+
 say ""
 say "== Done =="
 say "Panel URL:   http://$HX_LISTEN_IP:$HX_LISTEN_PORT/"
 say "Login:       Keenetic web UI credentials (NDMS), LAN access only"
 say "Logs:        $LOGDIR/panel.log, $LOGDIR/lighttpd-error.log, /opt/var/log/xray/error.log"
 say "Backups:     $DEST/backups/"
-say "Cron:        ip-sync (2 min), auto-select, watchdog, sub-refresh, keendns-sync (every minute), self-update (every 10 min)"
+say "Cron:        ip-sync (2 min), auto-select, watchdog, sub-refresh, keendns-sync, proxy0-setup (every minute), self-update (every 10 min)"
 say "Settings:    $DEST/panel.conf"

@@ -4,8 +4,20 @@
 
 # ---------------------------------------------------------------- outbound builder
 
-hx_uplink_iface() { # echoes configured uplink interface name or empty
-    jq -r '.uplink_iface // ""' "$HX_STATE" 2>/dev/null
+hx_uplink_iface() { # echoes configured uplink netdev (validated) or empty
+    _if=$(jq -r '.uplink_iface // ""' "$HX_STATE" 2>/dev/null)
+    case "$_if" in
+        ''|*[!A-Za-z0-9._-]*) _if="" ;;
+        *) [ -d "/sys/class/net/$_if" ] || _if="" ;;
+    esac
+    if [ -z "$_if" ] && [ -r "$HX_DIR/proxy0.uplink" ]; then
+        read -r _u1 _u2 _urest < "$HX_DIR/proxy0.uplink" 2>/dev/null || true
+        case "${_u2:-}" in
+            ''|*[!A-Za-z0-9._-]*) ;;
+            *) [ -d "/sys/class/net/$_u2" ] && _if="$_u2" ;;
+        esac
+    fi
+    printf '%s' "$_if"
 }
 
 # --- DNS resolution for outbound server addresses ----------------------------
@@ -130,7 +142,16 @@ hx_build_outbound() { # $1 = descriptor JSON [$2 = resolved IPv4 override] -> ou
 }
 
 hx_outbounds_file() { # stdin: proxy outbound JSON -> full outbounds config
-    jq -s -c '{outbounds: [.[0], {tag:"direct", protocol:"freedom"}, {tag:"block", protocol:"blackhole", settings:{response:{type:"http"}}}]}'
+    _ob_iface=$(hx_uplink_iface)
+    jq -s -c --arg iface "$_ob_iface" '
+        {outbounds: [
+            .[0],
+            ({tag:"direct", protocol:"freedom"} + (
+                if $iface != "" then {streamSettings:{sockopt:{interface:$iface}}} else {} end
+            )),
+            {tag:"block", protocol:"blackhole", settings:{response:{type:"http"}}}
+        ]}
+    '
 }
 
 hx_is_auto() { # $1 = server JSON; rc 0 if this is an Auto (balancer) profile
@@ -146,7 +167,8 @@ hx_build_auto_config() { # $1 = auto server JSON -> canonical sparse config on s
         (.config // {}) as $cfg |
         {
             outbounds: [ ($cfg.outbounds // [])[] |
-                if (type == "object" and (.protocol // "") == "vless" and $iface != "") then
+                if (type == "object" and $iface != ""
+                    and ((.protocol // "") as $p | ($p != "" and $p != "blackhole" and $p != "dns"))) then
                     . as $o |
                     (($o.streamSettings // {}) | if type == "object" then . else {} end) as $ss |
                     $o + {streamSettings: ($ss + {sockopt: ((($ss.sockopt // {}) | if type == "object" then . else {} end) + {interface: $iface})})}
