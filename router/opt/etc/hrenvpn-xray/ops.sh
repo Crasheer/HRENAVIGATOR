@@ -21,7 +21,7 @@ hx_uplink_iface() { # echoes configured uplink netdev (validated) or empty
 }
 
 # --- DNS resolution for outbound server addresses ----------------------------
-# Xray resolves the "vnext.address" domain through the router resolver
+# Xray resolves the flat "settings.address" domain through the router resolver
 # (/etc/resolv.conf -> 127.0.0.1). When Keenetic Proxy0 is the default route
 # and is being reordered/toggled, that resolver path can transiently loop or
 # fail, which broke both fresh panel probes and new Xray connections to Fin.
@@ -110,17 +110,14 @@ hx_build_outbound() { # $1 = descriptor JSON [$2 = resolved IPv4 override] -> ou
         {
             tag: "proxy",
             protocol: "vless",
-            settings: {
-                vnext: [{
-                    address: (($addr // "") | if . != "" then . else $d.host end),
-                    port: ($d.port | tonumber),
-                    users: [{
-                        id: $d.uuid,
-                        encryption: (($d.encryption // "") | if . == "" then "none" else . end),
-                        flow: ($d.flow // "")
-                    }]
-                }]
-            },
+            # Xray-core 26.12.22 removed the single-user "vnext" form for
+            # VLESS outbounds; use flat settings (address/port/id/flow).
+            settings: ({
+                address: (($addr // "") | if . != "" then . else $d.host end),
+                port: ($d.port | tonumber),
+                id: $d.uuid,
+                encryption: (($d.encryption // "") | if . == "" then "none" else . end)
+            } + (if (($d.flow // "") != "") then {flow: $d.flow} else {} end)),
             streamSettings: ((
                 if $d.type == "xhttp" then
                     { network: "xhttp" } + $sec + {
@@ -1032,7 +1029,7 @@ hx_sync_active_ip() { # assumes state lock held; reapplies active vless server i
     [ -n "$_sa_host" ] || return 0
     hx_is_ipv4 "$_sa_host" && return 0
     _sa_iface=$(hx_uplink_iface)
-    _sa_cur=$(jq -r '.outbounds[0].settings.vnext[0].address // ""' "$HX_OUTBOUNDS" 2>/dev/null)
+    _sa_cur=$(jq -r '.outbounds[0].settings.address // .outbounds[0].settings.vnext[0].address // ""' "$HX_OUTBOUNDS" 2>/dev/null)
     if ! _sa_new=$(hx_resolve_host "$_sa_host" "$_sa_iface" 2>/dev/null) || ! hx_is_ipv4 "$_sa_new"; then
         printf '%s failed\n' "$(now_ts)" > "$HX_RUN/ip-sync.last" 2>/dev/null
         hx_log "ip-sync resolve failed server=$_sa_active"
