@@ -441,15 +441,12 @@ if [ "$_provider_prio" -gt 1 ]; then
     [ "$_px_priority" -gt 65534 ] && _px_priority=65534
 fi
 
-# Keep the panel's Xray uplink on a real kernel netdev (fixes stale/empty values).
+# Keep the panel's Xray uplink and outbounds on the real WAN netdev. A stale
+# value can point to another existing netdev (e.g. eth4 while WAN is eth3),
+# so compare with the detected WAN netdev instead of only checking existence.
 if [ -f "$HX_STATE" ]; then
     _cur=$(jq -r '.uplink_iface // ""' "$HX_STATE" 2>/dev/null)
-    _state_bad=0
-    case "$_cur" in
-        ''|*[!A-Za-z0-9._-]*) _state_bad=1 ;;
-        *) [ -d "/sys/class/net/$_cur" ] || _state_bad=1 ;;
-    esac
-    if [ "$_state_bad" = "1" ]; then
+    if [ "$_cur" != "$_netdev" ]; then
         if jq --arg i "$_netdev" '.uplink_iface = $i | .updated = (now | floor)' \
             "$HX_STATE" > "$_tmp_out" 2>/dev/null && [ -s "$_tmp_out" ]; then
             if chmod 600 "$_tmp_out" 2>/dev/null && mv -f "$_tmp_out" "$HX_STATE" 2>/dev/null; then
@@ -467,11 +464,12 @@ fi
 
 # Bind Xray outbounds to the WAN netdev before Proxy0 takes the default route.
 # Otherwise Xray's own dials would follow the default route into Proxy0 -> loop.
+# Always force the detected WAN netdev: an existing but wrong interface (for
+# example eth4 on a router whose WAN is eth3) would otherwise keep Xray from
+# dialing its servers and every tunnel test would time out.
 px_bind_outbounds() {
     [ -f "$HX_OUTBOUNDS" ] || return 0
-    _valid=$(ls /sys/class/net 2>/dev/null | jq -R . | jq -s -c . 2>/dev/null)
-    [ -n "$_valid" ] || _valid="[]"
-    jq --arg i "$_netdev" --argjson valid "$_valid" '
+    jq --arg i "$_netdev" '
         if (.outbounds | type) != "array" then . else
             .outbounds |= map(
                 if (type == "object")
@@ -479,10 +477,7 @@ px_bind_outbounds() {
                     . as $o |
                     (($o.streamSettings // {}) | if type == "object" then . else {} end) as $ss |
                     (($ss.sockopt // {}) | if type == "object" then . else {} end) as $so |
-                    (($so.interface // "") as $cur |
-                        if ($cur == "" or (($valid | index($cur)) == null))
-                        then $o + {streamSettings: ($ss + {sockopt: ($so + {interface: $i})})}
-                        else $o end)
+                    $o + {streamSettings: ($ss + {sockopt: ($so + {interface: $i})})}
                 else . end
             )
         end
