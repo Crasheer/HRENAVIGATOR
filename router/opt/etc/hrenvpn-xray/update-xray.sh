@@ -261,7 +261,12 @@ case "$MODE" in
             xray_rollback
             xray_fail "Не найден init-скрипт XKeen"
         }
-        _xrestart_out=$("$HX_XKEEN_INIT" restart 2>&1)
+        # Capture restart output through a regular file, never a pipe: the
+        # daemonized Xray inherits stdout/stderr and would keep a pipe open,
+        # hanging command substitution forever and preventing state save.
+        _xrestart_log="$UPD_TMP/xkeen-restart.log"
+        "$HX_XKEEN_INIT" restart >"$_xrestart_log" 2>&1
+        _xrestart_out=$(cat "$_xrestart_log" 2>/dev/null)
         _xready=0
         _xi=0
         while [ "$_xi" -lt 30 ]; do
