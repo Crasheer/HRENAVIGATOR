@@ -72,10 +72,12 @@ resolve_source() {
     _tgz="$HX_TMP_SRC/repo.tar.gz"
     _got=0
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 15 --max-time 180 "$_url" -o "$_tgz" && _got=1
+        curl -4 -fsSL --connect-timeout 15 --max-time 180 "$_url" -o "$_tgz" && _got=1
     fi
     if [ "$_got" != "1" ] && command -v wget >/dev/null 2>&1; then
-        wget -q -T 20 -O "$_tgz" "$_url" && _got=1
+        _w4=""
+        wget --help 2>&1 | grep -q -- '-4' && _w4="-4"
+        wget $_w4 -q -T 20 -O "$_tgz" "$_url" && _got=1
     fi
     [ "$_got" = "1" ] || die "cannot download $_url (install curl: opkg install curl ca-bundle)"
     tar -xzf "$_tgz" -C "$HX_TMP_SRC" >/dev/null 2>&1 || die "cannot extract repository archive"
@@ -94,9 +96,28 @@ install_packages() { # $1 = space-separated Entware package names (empty = nothi
     [ -n "${1:-}" ] || return 0
     command -v opkg >/dev/null 2>&1 || die "opkg not found: install Entware on the router first"
     say "-- Installing Entware packages:$1"
+    # Some Keenetic routers resolve AAAA records but have no working IPv6.
+    # opkg invokes wget; put a temporary IPv4-only wget wrapper first in PATH.
+    _hx_saved_path="$PATH"
+    _hx_w4dir=""
+    _hx_wget=$(command -v wget 2>/dev/null || true)
+    if [ -n "$_hx_wget" ] && "$_hx_wget" --help 2>&1 | grep -q -- '-4'; then
+        _hx_w4dir="/tmp/hrenvpn-opkg-ipv4.$$"
+        if mkdir -p "$_hx_w4dir" 2>/dev/null; then
+            printf '#!/bin/sh\nexec "%s" -4 "$@"\n' "$_hx_wget" > "$_hx_w4dir/wget" 2>/dev/null \
+                && chmod 755 "$_hx_w4dir/wget" 2>/dev/null \
+                && { PATH="$_hx_w4dir:$PATH"; export PATH; }
+        fi
+    fi
     opkg update >/dev/null 2>&1 || warn "opkg update reported errors, continuing"
     # shellcheck disable=SC2086
-    opkg install $1 || die "opkg install failed:$1"
+    if ! opkg install $1; then
+        [ -n "$_hx_w4dir" ] && rm -rf "$_hx_w4dir" 2>/dev/null
+        PATH="$_hx_saved_path"; export PATH
+        die "opkg install failed:$1"
+    fi
+    [ -n "$_hx_w4dir" ] && rm -rf "$_hx_w4dir" 2>/dev/null
+    PATH="$_hx_saved_path"; export PATH
 }
 
 php_cgi() { # run PHP-CGI without inherited lighttpd CGI request variables

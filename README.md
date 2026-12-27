@@ -89,7 +89,7 @@
 - **XKeen + Xray-core** — ставится первой командой ниже. Современный XKeen создаёт init `/opt/etc/init.d/S24xray`, старые версии и лёгкая сборка — `/opt/etc/init.d/S99xkeen`; панель поддерживает оба варианта.
 - **Лёгкая сборка Xray** — `install-xray.sh` поддерживает `mipsel` и `aarch64` (ARM64), автоматически выбирая `light/` или `light-arm64/`; см. раздел «Лёгкий вариант для mipsel и ARM64 (aarch64)».
 - Свободный LAN-порт (по умолчанию `8095`); вход проверяется через веб-интерфейс Keenetic (NDMS `/auth`, по умолчанию `http://192.168.1.1/auth`).
-- Для проверки и автообновления панели, а также для обновления Xray нужен доступ с роутера к GitHub: `raw.githubusercontent.com`, `github.com` и `api.github.com` (проверка последнего релиза `XTLS/Xray-core` и загрузка бинарника). Без него установка и обычная работа панели продолжаются, а проверка/обновление вернут ошибку.
+- Для проверки и автообновления панели, а также для обновления Xray нужен доступ с роутера к GitHub: `raw.githubusercontent.com`, `github.com` и `api.github.com` (проверка последнего релиза `XTLS/Xray-core` и загрузка бинарника). Загрузчики используют IPv4 (`curl -4` / `wget -4`), чтобы не зависать на роутерах, где IPv6 есть в DNS, но не работает по факту. Без GitHub установка и обычная работа панели продолжаются, а проверка/обновление вернут ошибку.
 - В `03_inbounds.json` XKeen должен быть inbound на порту `1181` (redirect/dokodemo-door); локальный SOCKS `127.0.0.1:1182` для health-check watchdog `install.sh` добавляет сам, если его нет (с резервной копией). Если порты отличаются, измените константы в `lib.sh` / `ops.sh` или переменную `HX_HEALTH_SOCKS_PORT`.
 
 Пакеты Entware (`jq`, `curl`, `ca-bundle`, `lighttpd`, `lighttpd-mod-cgi`, `lighttpd-mod-setenv`, `php8-cgi`, `php8-mod-curl`, `php8-mod-sodium`) `install.sh` доустанавливает сам, если их нет. Установка и обновление выполняются от `root`, потому что панель редактирует `/opt/etc/xray/configs` и управляет init-скриптом XKeen.
@@ -101,7 +101,7 @@
 ### 1. Xray (XKeen)
 
 ```sh
-opkg install tar && curl -fsSL https://raw.githubusercontent.com/Skrill0/XKeen/main/install.sh | PATH="/opt/sbin:/opt/bin:$PATH" sh
+opkg install tar && curl -4 -fsSL https://raw.githubusercontent.com/Skrill0/XKeen/main/install.sh | PATH="/opt/sbin:/opt/bin:$PATH" sh
 ```
 
 Это официальный установщик XKeen: скачивает `xkeen`, запускает `xkeen -i`, затем в меню выбирается установка XKeen + Xray (GeoIP/GeoSite — при необходимости). Если XKeen уже установлен, шаг можно пропустить.
@@ -113,7 +113,13 @@ opkg install tar && curl -fsSL https://raw.githubusercontent.com/Skrill0/XKeen/m
 Если внутренний накопитель маленький (например, Keenetic Giga KN-1010: ~55 МБ) или нужна минимальная сборка Xray без GeoIP/GeoSite, вместо шага 1 используйте лёгкую сборку Xray из этого репозитория:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install-xray.sh | sh
+curl -4 -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install-xray.sh | sh
+```
+
+Если `curl` ещё не установлен (частая ситуация на чистом Entware), выполните ту же установку через `wget`:
+
+```sh
+wget -4 -qO- https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install-xray.sh | sh
 ```
 
 `install-xray.sh` сам определяет архитектуру роутера (`uname -m` + `opkg print-architecture`) и ставит из репозитория:
@@ -128,8 +134,16 @@ curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install-
 ### 2. HRENAVIGATOR
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.sh | sh
+curl -4 -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.sh | sh
 ```
+
+Если `curl` ещё не установлен, используйте `wget`:
+
+```sh
+wget -4 -qO- https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.sh | sh
+```
+
+`install.sh` сам доустановит `curl`, `jq` и необходимые PHP-модули через `opkg` (для `opkg`/`wget` применяется IPv4-обёртка, чтобы `opkg update` не зависал на нерабочем IPv6).
 
 Одна команда — всё остальное делает `install.sh`:
 
@@ -170,7 +184,7 @@ http://<LAN_IP>:8095/
 Повторите вторую команду:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.sh | sh
+curl -4 -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.sh | sh
 ```
 
 Существующие `state.json`, `panel.conf` и `backups/` сохраняются; в `backups/install-*` создаётся резервная копия заменяемых файлов.
@@ -493,6 +507,7 @@ crontab -l 2>/dev/null || cat /opt/var/spool/cron/crontabs/root
 - **Обновление подписки зависло / `409`** — уже выполняется другое обновление; lock автоматически считается устаревшим через 900 секунд.
 - **Автообновление подписок не запускается** — проверьте строку `sub-refresh.sh` в crontab, `enabled` в `.sub_auto` и `panel.log`.
 - **Не удалось проверить обновления панели (`502`)** — нет доступа к `raw.githubusercontent.com` с роутера; проверьте DNS/маршрут и повторите.
+- **`curl: not found`, `opkg update` или загрузка с GitHub зависает** — на некоторых роутерах IPv6 есть в DNS, но не работает (запросы уходят на недоступный IPv6-адрес). Используйте `curl -4` / `wget -4` (например, `wget -4 -qO- https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.sh | sh`). Начиная с версии `1.4.5` `install.sh`, `install-xray.sh` и фоновые загрузчики панели принудительно используют IPv4 для GitHub, а `install.sh` передаёт `wget -4` в `opkg`.
 - **Обновление панели зависло / `409`** — уже выполняется другой worker; lock `/tmp/hrenvpn-xray/app-update.lock` устаревает через 900 секунд, после этого обновление можно повторить.
 - **`curl: undefined symbol: curl_multi_get_offt` после `opkg install`** — в Entware обновился только `curl`, а `libcurl` остался старым. Выполните `opkg update && opkg upgrade libcurl` (при необходимости `opkg install --force-reinstall libcurl libnghttp2 curl ca-bundle`) и проверьте `LD_BIND_NOW=1 curl -V`.
 - **`Тест скорости не удался: ... curl: (22) The requested URL returned error: 429`** — Cloudflare временно ограничил частоту запросов с выходного IP сервера. В версии `1.1.0+` тест автоматически переключается на резервные источники (`httpbin.org`, `speedtest.selectel.ru`); если ошибка осталась, повторите тест позже или обновите панель до `1.1.0`.

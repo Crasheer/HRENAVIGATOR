@@ -65,10 +65,10 @@ upd_download_and_install() { # $1 trigger (auto|manual)
     hx_app_update_lock_touch
     _dl=0
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 15 --max-time 180 "$HX_APP_TARBALL_URL" -o "$_tgz" 2>/dev/null && _dl=1
+        curl -4 -fsSL --connect-timeout 15 --max-time 180 "$HX_APP_TARBALL_URL" -o "$_tgz" 2>/dev/null && _dl=1
     fi
     if [ "$_dl" != "1" ] && command -v wget >/dev/null 2>&1; then
-        wget -q -T 20 -O "$_tgz" "$HX_APP_TARBALL_URL" 2>/dev/null && _dl=1
+        wget -4 -q -T 20 -O "$_tgz" "$HX_APP_TARBALL_URL" 2>/dev/null && _dl=1
     fi
     if [ "$_dl" != "1" ]; then
         upd_state_result error "Не удалось скачать архив с GitHub" "$_from" "" "$_trig"

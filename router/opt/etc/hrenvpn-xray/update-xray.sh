@@ -147,10 +147,10 @@ case "$MODE" in
             _xzip="$UPD_TMP/xray.zip"
             _xdl=0
             if command -v curl >/dev/null 2>&1; then
-                curl -fsSL --connect-timeout 15 --max-time 240 "$_xurl" -o "$_xzip" 2>/dev/null && _xdl=1
+                curl -4 -fsSL --connect-timeout 15 --max-time 240 "$_xurl" -o "$_xzip" 2>/dev/null && _xdl=1
             fi
             if [ "$_xdl" != "1" ] && command -v wget >/dev/null 2>&1; then
-                wget -q -T 30 -O "$_xzip" "$_xurl" 2>/dev/null && _xdl=1
+                wget -4 -q -T 30 -O "$_xzip" "$_xurl" 2>/dev/null && _xdl=1
             fi
             [ "$_xdl" = "1" ] || xray_fail "Не удалось скачать Xray $XUP_TO с GitHub"
             command -v unzip >/dev/null 2>&1 || xray_fail "Не найден unzip для распаковки Xray"
@@ -165,10 +165,10 @@ case "$MODE" in
             _xcand="$UPD_TMP/xray"
             _xdl=0
             if command -v curl >/dev/null 2>&1; then
-                curl -fsSL --connect-timeout 15 --max-time 180 "$_xurl" -o "$_xcand" 2>/dev/null && _xdl=1
+                curl -4 -fsSL --connect-timeout 15 --max-time 180 "$_xurl" -o "$_xcand" 2>/dev/null && _xdl=1
             fi
             if [ "$_xdl" != "1" ] && command -v wget >/dev/null 2>&1; then
-                wget -q -T 30 -O "$_xcand" "$_xurl" 2>/dev/null && _xdl=1
+                wget -4 -q -T 30 -O "$_xcand" "$_xurl" 2>/dev/null && _xdl=1
             fi
             [ "$_xdl" = "1" ] || xray_fail "Не удалось скачать облегчённую сборку Xray"
         fi

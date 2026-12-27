@@ -92,10 +92,12 @@ if [ -z "$SRC" ]; then
     _tgz="$TMP_SRC/repo.tar.gz"
     _got=0
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 15 --max-time 180 "$_url" -o "$_tgz" && _got=1
+        curl -4 -fsSL --connect-timeout 15 --max-time 180 "$_url" -o "$_tgz" && _got=1
     fi
     if [ "$_got" != "1" ] && command -v wget >/dev/null 2>&1; then
-        wget -q -T 20 -O "$_tgz" "$_url" && _got=1
+        _w4=""
+        wget --help 2>&1 | grep -q -- '-4' && _w4="-4"
+        wget $_w4 -q -T 20 -O "$_tgz" "$_url" && _got=1
     fi
     [ "$_got" = "1" ] || die "cannot download $_url (install curl: opkg install curl ca-bundle)"
     tar -xzf "$_tgz" -C "$TMP_SRC" >/dev/null 2>&1 || die "cannot extract repository archive"
@@ -197,4 +199,4 @@ say "Xray:     $DEST_XRAY (Xray-core v26.12.22 ${ARCH_LABEL}, UPX; $(du -k "$DES
 say "Service:  $DEST_INIT (XKeen-compatible, Redirect; ports 1181 and 127.0.0.1:1182)"
 say "Configs:  $DEST_CFG"
 say "Free:     $(df -Pk /opt 2>/dev/null | awk 'NR==2 {print $4 " KiB"}') in /opt"
-say "Next:     curl -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.sh | sh"
+say "Next:     curl -4 -fsSL https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/install.sh | sh"

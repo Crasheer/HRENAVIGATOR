@@ -240,7 +240,7 @@ hx_fetch_sub() { # $1 = url; sets SUB_FILE, SUB_ERR, SUB_HTTP
     attempt=1
     while [ "$attempt" -le 3 ]; do
         rm -f "$raw" "$errf"
-        code=$(curl -sS -L --connect-timeout 8 --max-time 50 -A "$HX_SUB_UA" \
+        code=$(curl -4 -sS -L --connect-timeout 8 --max-time 50 -A "$HX_SUB_UA" \
             -H "X-HWID: $hwid" -H "X-Device-OS: $HX_DEVICE_OS" \
             -H "X-Ver-OS: $osv" -H "X-Device-Model: $HX_DEVICE_MODEL" \
             -o "$raw" -w '%{http_code}' "$url" 2>"$errf") || true
@@ -310,7 +310,7 @@ hx_fetch_auto_config() { # $1 = url; sets SUB_AUTO_FILE (JSON array) or returns 
     attempt=1
     while [ "$attempt" -le 3 ]; do
         rm -f "$raw" "$errf"
-        code=$(curl -sS -L --connect-timeout 8 --max-time 50 -A "$HX_SUB_AUTO_UA" \
+        code=$(curl -4 -sS -L --connect-timeout 8 --max-time 50 -A "$HX_SUB_AUTO_UA" \
             -H "X-HWID: $hwid" -H "X-Device-OS: $HX_DEVICE_OS" \
             -H "X-Ver-OS: $osv" -H "X-Device-Model: $HX_DEVICE_MODEL" \
             -o "$raw" -w '%{http_code}' "$url" 2>"$errf") || true
@@ -632,11 +632,11 @@ hx_app_update_fetch_remote() { # prints remote VERSION; sets APP_UPDATE_ERR on f
     APP_UPDATE_ERR=""
     _aremote=""
     if command -v curl >/dev/null 2>&1; then
-        _aremote=$(curl -fsSL --connect-timeout 6 --max-time 20 "$HX_APP_VERSION_URL" 2>/dev/null)
+        _aremote=$(curl -4 -fsSL --connect-timeout 6 --max-time 20 "$HX_APP_VERSION_URL" 2>/dev/null)
     fi
     if [ -z "$_aremote" ] && command -v wget >/dev/null 2>&1; then
         _avtmp="$HX_RUN/app-version.$$"
-        if wget -q -T 12 -O "$_avtmp" "$HX_APP_VERSION_URL" 2>/dev/null; then
+        if wget -4 -q -T 12 -O "$_avtmp" "$HX_APP_VERSION_URL" 2>/dev/null; then
             _aremote=$(cat "$_avtmp" 2>/dev/null)
         fi
         rm -f "$_avtmp" 2>/dev/null || true
@@ -799,8 +799,8 @@ hx_xray_ver_gt() { # rc 0 if version $1 > version $2
 hx_xray_fetch_official_version() { # prints latest XTLS/Xray-core release version (without v)
     _xoeff=""
     if command -v curl >/dev/null 2>&1; then
-        _xoeff=$(curl -fsSLI --connect-timeout 8 --max-time 20 -o /dev/null -w '%{url_effective}' "$HX_XRAY_RELEASES_URL" 2>/dev/null) || _xoeff=""
-        [ -n "$_xoeff" ] || _xoeff=$(curl -fsSL --connect-timeout 8 --max-time 25 -o /dev/null -w '%{url_effective}' "$HX_XRAY_RELEASES_URL" 2>/dev/null) || _xoeff=""
+        _xoeff=$(curl -4 -fsSLI --connect-timeout 8 --max-time 20 -o /dev/null -w '%{url_effective}' "$HX_XRAY_RELEASES_URL" 2>/dev/null) || _xoeff=""
+        [ -n "$_xoeff" ] || _xoeff=$(curl -4 -fsSL --connect-timeout 8 --max-time 25 -o /dev/null -w '%{url_effective}' "$HX_XRAY_RELEASES_URL" 2>/dev/null) || _xoeff=""
     fi
     _xover=$(printf '%s' "$_xoeff" | sed 's#/*$##; s#^.*/##; s#^v##')
     hx_xray_version_valid "$_xover" || return 1
@@ -811,7 +811,7 @@ hx_xray_fetch_light_version() { # $1 = arch (mipsel|aarch64) -> version of bundl
     _xarch="$1"
     _xlight_path="light/XRAY_VERSION"
     [ "$_xarch" = "aarch64" ] && _xlight_path="light-arm64/XRAY_VERSION"
-    _xlv=$(curl -fsSL --connect-timeout 8 --max-time 20 "$HX_XRAY_RAW_BASE/$_xlight_path" 2>/dev/null | tr -d '\r\n ')
+    _xlv=$(curl -4 -fsSL --connect-timeout 8 --max-time 20 "$HX_XRAY_RAW_BASE/$_xlight_path" 2>/dev/null | tr -d '\r\n ')
     hx_xray_version_valid "$_xlv" || return 1
     printf '%s' "$_xlv"
 }
