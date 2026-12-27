@@ -333,10 +333,19 @@ if [ "$_exists" != "true" ]; then
             exit 0
         fi
         hx_ndmc -c "system configuration save" >/dev/null 2>&1 || true
-        _cout=$(px_ndm "components commit")
-        _crc=$?
-        if [ "$_crc" != "0" ]; then
-            px_say "components commit returned rc=$_crc: $(printf '%s' "$_cout" | tr '\r\n' '  ' | cut -c1-120)"
+        # `ndmc -c "components commit"` is a continue-command and gets cancelled
+        # when the one-shot CLI exits. Use the local RCI HTTP endpoint instead:
+        # it starts the update task and lets the router reboot after download.
+        _cout=$(px_rci_post "components/commit" '{}' 2>/dev/null) || _cout=""
+        if [ -n "$_cout" ]; then
+            _crc=0
+        else
+            _cout=$(px_ndm "components commit" 2>&1)
+            _crc=$?
+        fi
+        if [ "$_crc" != "0" ] || [ -z "$_cout" ]; then
+            px_say "components commit failed (rc=$_crc): $(printf '%s' "$_cout" | tr '\r\n' '  ' | cut -c1-120)"
+            exit 0
         fi
         px_say "proxy component queued; installation committed (router will reboot)"
         exit 0
