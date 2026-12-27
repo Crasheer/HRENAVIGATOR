@@ -160,6 +160,12 @@ ensure_dependencies() {
     # libcurl/nghttp2 and curl when curl fails to start.
     if [ -x "$CURL" ] && ! "$CURL" --version >/dev/null 2>&1; then
         say "-- Repairing curl/libcurl mismatch..."
+        # Fresh routers may not have libnghttp2 at all (curl then fails with
+        # "libnghttp2.so.14: cannot open shared object file"). Upgrade would
+        # skip a missing package, so install it first.
+        if ! opkg list-installed 2>/dev/null | grep -q '^libnghttp2 '; then
+            install_packages "libnghttp2" install
+        fi
         install_packages "libcurl libnghttp2" upgrade
         if ! "$CURL" --version >/dev/null 2>&1; then
             install_packages "curl ca-bundle" upgrade

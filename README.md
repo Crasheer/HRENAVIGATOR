@@ -160,7 +160,7 @@ wget -4 -qO- https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/instal
 - устанавливает `08_hx_metrics.json` (Xray StatsService на `127.0.0.1:10086`) для точного графика скорости туннеля, с проверкой конфигурации и перезапуском XKeen при изменении;
 - сохраняет версию Xray в `/opt/etc/hrenvpn-xray/xray-version`: на Xray `26.12.22+` график использует метрики Xray, на более старых ядрах — живые счётчики WAN-интерфейса;
 - запускает `/opt/etc/init.d/S99hrenvpn-xray`: панель и cron-демон `crond` (если cron ещё не запущен; init-скрипт панели также поднимает `crond` при загрузке роутера — иначе `watchdog`, `auto-select` и `proxy0-setup` не работают);
-- проверяет, что установленный `curl` запускается; при рассинхроне версий `curl`/`libcurl` (ошибка `curl_multi_get_offt`) обновляет `libcurl`/`libnghttp2` через `opkg`;
+- проверяет, что установленный `curl` запускается; при рассинхроне версий `curl`/`libcurl` (ошибка `curl_multi_get_offt`) или отсутствии `libnghttp2` устанавливает `libnghttp2` и обновляет `libcurl`/`libnghttp2` через `opkg`;
 - запускает `keendns-sync.sh` и `proxy0-setup.sh`: `keendns-sync.sh` исправляет KeenDNS upstream на LAN-адрес панели, `proxy0-setup.sh` создаёт/настраивает нативное подключение `Proxy0` (если в прошивке нет компонента NDMS `proxy`, он ставится один раз с перезагрузкой роутера; после перезагрузки cron завершает настройку);
 - добавляет в crontab `root` (без дублирования и без удаления других задач) строки для `ip-sync.sh`, `auto-select.sh`, `watchdog.sh`, `sub-refresh.sh`, `keendns-sync.sh`, `proxy0-setup.sh`, `update.sh auto`;
 - проверяет синтаксис lighttpd, shell-скриптов и PHP;
