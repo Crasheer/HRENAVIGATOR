@@ -39,10 +39,13 @@ PX_WARN_TS="$HX_DIR/proxy0.warn.ts"
 PX_BOUNCE_TS="$HX_DIR/proxy0.bounce.ts"
 PX_XKEEN_EXCLUDE="/opt/etc/xkeen/ip_exclude.lst"
 PX_XKEEN_HELPER="/opt/etc/xkeen/hx-exclude-print.sh"
+PX_XKEEN_POLICY_DESC="XKeen"
+PX_XKEEN_POLICY_BACKUP="$HX_BACKUPS/xkeen-policies.pre-policy.json"
 PX_RCI="http://localhost:79/rci"
 PX_NDNS_PEERS="31.135.14.238 178.250.154.58 95.213.212.50 185.162.93.70 87.228.71.67 5.35.2.42"
 PX_COMPONENT_BACKOFF=21600
 _px_excl_changed=0
+_px_policy_changed=0
 _px_xkeen_restarted=0
 
 px_say() {
@@ -61,6 +64,12 @@ px_issue() { # log at most once per hour to keep cron quiet
 
 px_rci() {
     curl -fsS --connect-timeout 2 --max-time 8 "$PX_RCI/$1" 2>/dev/null
+}
+
+px_rci_post() { # $1 = path (empty for root), $2 = JSON body
+    curl -fsS --connect-timeout 2 --max-time 8 \
+        -H 'Content-Type: application/json' -X POST \
+        --data-binary "$2" "$PX_RCI/$1" 2>/dev/null
 }
 
 px_ndm() {
@@ -221,6 +230,51 @@ px_sync_xkeen_excludes() {
     done
     # Modern XKeen S24xray does not read ip_exclude.lst by itself; add support.
     px_patch_xkeen_excludes
+}
+
+# XKeen Redirect scopes its nat PREROUTING jump by the connmark of a Keenetic
+# policy whose description is "xkeen" (case-insensitive). Without that policy
+# XKeen redirects every LAN TCP connection to Xray, bypassing the provider's
+# direct routing and Keenetic dns-proxy domain routes through Proxy0/WireGuard.
+# Create an unassigned policy with description "XKeen" when none exists; the
+# policy has no permitted interfaces and no hosts, so normal LAN/TV traffic
+# stays direct while domains explicitly routed in Keenetic go to their profile.
+px_ensure_xkeen_policy() {
+    [ -d /opt/etc/xkeen ] || return 0
+    [ -x "$HX_XKEEN_INIT" ] || return 0
+    _pols=$(px_rci show/ip/policy)
+    [ -n "$_pols" ] || { px_issue "cannot read Keenetic policies; XKeen scoping policy deferred"; return 0; }
+    if printf '%s' "$_pols" | jq -e 'to_entries[]? | select(((.value.description // "") | ascii_downcase) == "xkeen")' >/dev/null 2>&1; then
+        return 0
+    fi
+    _name=""
+    _i=1
+    while [ "$_i" -le 32 ]; do
+        if ! printf '%s' "$_pols" | jq -e --arg n "Policy$_i" 'has($n)' >/dev/null 2>&1; then
+            _name="Policy$_i"
+            break
+        fi
+        _i=$((_i + 1))
+    done
+    [ -n "$_name" ] || { px_issue "cannot find a free NDMS policy name for XKeen"; return 0; }
+    if [ ! -f "$PX_XKEEN_POLICY_BACKUP" ]; then
+        mkdir -p "${PX_XKEEN_POLICY_BACKUP%/*}" 2>/dev/null || true
+        printf '%s\n' "$_pols" > "$PX_XKEEN_POLICY_BACKUP" 2>/dev/null || true
+        chmod 600 "$PX_XKEEN_POLICY_BACKUP" 2>/dev/null || true
+    fi
+    _payload=$(jq -cn --arg n "$_name" --arg d "$PX_XKEEN_POLICY_DESC" '{ip:{policy:{($n):{description:$d}}}}' 2>/dev/null)
+    [ -n "$_payload" ] || { px_issue "cannot build XKeen policy request"; return 0; }
+    _resp=$(px_rci_post "" "$_payload") || _resp=""
+    _pols2=$(px_rci show/ip/policy)
+    if ! printf '%s' "$_pols2" | jq -e 'to_entries[]? | select(((.value.description // "") | ascii_downcase) == "xkeen")' >/dev/null 2>&1; then
+        px_issue "cannot create Keenetic policy '$_name' (XKeen): $(printf '%s' "$_resp" | tr '\r\n' '  ' | cut -c1-140)"
+        return 0
+    fi
+    _sresp=$(px_rci_post "" '{"system":{"configuration":{"save":true}}}') || _sresp=""
+    [ -n "$_sresp" ] || px_issue "XKeen policy created but configuration save failed"
+    _px_policy_changed=1
+    px_say "created Keenetic policy $_name (description $PX_XKEEN_POLICY_DESC) to scope XKeen Redirect"
+    return 0
 }
 
 # Serialize with cron/install runs. A stale lock is dropped after 5 min.
@@ -476,12 +530,16 @@ px_bind_outbounds() {
     return 0
 }
 
-# Write XKeen excludes first: the outbounds restart below will load them too.
+# Write XKeen excludes and policy first: the outbounds restart below will load them too.
 px_sync_xkeen_excludes
+px_ensure_xkeen_policy
 px_bind_outbounds || exit 0
-if [ "$_px_excl_changed" = "1" ] && [ "$_px_xkeen_restarted" != "1" ]; then
-    px_restart_xkeen || exit 0
-    px_say "XKeen firewall reloaded with WireGuard excludes"
+if [ "$_px_excl_changed" = "1" ] || [ "$_px_policy_changed" = "1" ]; then
+    if [ "$_px_xkeen_restarted" != "1" ]; then
+        px_restart_xkeen || exit 0
+        [ "$_px_excl_changed" = "1" ] && px_say "XKeen firewall reloaded with WireGuard excludes"
+        [ "$_px_policy_changed" = "1" ] && px_say "XKeen firewall reloaded with policy-scoped Redirect"
+    fi
 fi
 
 # ---------------------------------------------------------------- bypass routes
