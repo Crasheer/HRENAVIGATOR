@@ -38,6 +38,11 @@
   - ручное обновление одной кнопкой: скачивание актуального архива `main`, запуск `install.sh`, перезапуск панели с сохранением `state.json`;
   - **автообновление по расписанию** (1 / 3 / 6 / 12 / 24 часа, по умолчанию 6 часов) через cron-worker `update.sh auto`;
   - статус, ошибка и версии «от → до» сохраняются в `state.json` и показываются в интерфейсе.
+- **Обновление Xray**
+  - карточка «Обновление Xray» в разделе «Управление»: текущая версия, доступное обновление, проверка и установка одной кнопкой;
+  - версия берётся из последнего релиза `XTLS/Xray-core` на GitHub; на роутерах с достаточным местом в `/opt` скачивается официальный бинарник для архитектуры (`arm64-v8a` или `mips32le`), на маломощных `mipsel` (Giga) — UPX-сборка из `light/`/`light-arm64/` этого репозитория;
+  - перед установкой бинарник проверяется (`xray version`), старый `settings.vnext` в `04_outbounds.json` автоматически переводится в плоский формат `26.12.22+`, конфигурация проверяется `xray run -test`; создаётся резервная копия, XKeen перезапускается, при ошибке выполняется откат;
+  - после успешного обновления до `26.12.22+` график автоматически переходит на точные счётчики `Xray / туннель`.
 - **Диагностика**
   - график скорости активного соединения: на Xray `26.12.22+` — точные счётчики StatsService по VLESS-outbound’ам активного сервера/Auto (`Xray / туннель`, `/opt/etc/xray/configs/08_hx_metrics.json`); на старых ядрах Xray (например, `26.2.6`) счётчик downlink обновляется только при закрытии соединения, поэтому график автоматически использует живые счётчики WAN-интерфейса (`WAN / <iface>`, например `WAN / ppp0`); в крайнем случае — `Proxy0`;
   - автоматическое создание и настройка `Proxy0` при установке с сохранением подключения провайдера основным (маршрутом по умолчанию); на роутерах, где ещё нет компонента NDMS `proxy`, он ставится один раз с перезагрузкой;
@@ -84,7 +89,7 @@
 - **XKeen + Xray-core** — ставится первой командой ниже. Современный XKeen создаёт init `/opt/etc/init.d/S24xray`, старые версии и лёгкая сборка — `/opt/etc/init.d/S99xkeen`; панель поддерживает оба варианта.
 - **Лёгкая сборка Xray** — `install-xray.sh` поддерживает `mipsel` и `aarch64` (ARM64), автоматически выбирая `light/` или `light-arm64/`; см. раздел «Лёгкий вариант для mipsel и ARM64 (aarch64)».
 - Свободный LAN-порт (по умолчанию `8095`); вход проверяется через веб-интерфейс Keenetic (NDMS `/auth`, по умолчанию `http://192.168.1.1/auth`).
-- Для проверки и автообновления панели нужен доступ с роутера к GitHub (`raw.githubusercontent.com` и `github.com`). Без него установка и обычная работа панели продолжают работать, а проверка обновлений вернёт ошибку.
+- Для проверки и автообновления панели, а также для обновления Xray нужен доступ с роутера к GitHub: `raw.githubusercontent.com`, `github.com` и `api.github.com` (проверка последнего релиза `XTLS/Xray-core` и загрузка бинарника). Без него установка и обычная работа панели продолжаются, а проверка/обновление вернут ошибку.
 - В `03_inbounds.json` XKeen должен быть inbound на порту `1181` (redirect/dokodemo-door); локальный SOCKS `127.0.0.1:1182` для health-check watchdog `install.sh` добавляет сам, если его нет (с резервной копией). Если порты отличаются, измените константы в `lib.sh` / `ops.sh` или переменную `HX_HEALTH_SOCKS_PORT`.
 
 Пакеты Entware (`jq`, `curl`, `ca-bundle`, `lighttpd`, `lighttpd-mod-cgi`, `lighttpd-mod-setenv`, `php8-cgi`, `php8-mod-curl`, `php8-mod-sodium`) `install.sh` доустанавливает сам, если их нет. Установка и обновление выполняются от `root`, потому что панель редактирует `/opt/etc/xray/configs` и управляет init-скриптом XKeen.
@@ -342,6 +347,9 @@ system configuration save
 | POST | `update/check` | Проверить обновления на GitHub (`{}`); при занятом lock — `409` |
 | POST | `update/run` | Запустить установку обновления в фоне (`{}`); при занятом lock — `409` |
 | POST | `update/auto` | Настройки автообновления панели: `{"enabled":true}`, `{"interval":21600}` |
+| GET | `xray-update` | Статус обновления Xray: локальная/целевая/последняя версия, источник, ход выполнения |
+| POST | `xray-update/check` | Проверить доступное обновление Xray (`{}`); при занятом lock — `409` |
+| POST | `xray-update/run` | Запустить обновление Xray в фоне (`{}`); при занятом lock — `409` |
 | GET | `servers` | Подписки, серверы, авто-профили, `auto_select`, `sub_auto` |
 | POST | `ping` | TCP-пинг `{}` или `{"id":"..."}` |
 | POST | `uplink` | Выбор uplink-интерфейса: `{"iface":"auto"}` или имя интерфейса |
@@ -380,6 +388,8 @@ curl -sS -b /tmp/hx-cookies.txt "http://<LAN_IP>:8095/cgi-bin/api.sh/status"
 | `/opt/etc/hrenvpn-xray/lighttpd.conf.in` | Шаблон конфигурации lighttpd |
 | `/opt/etc/hrenvpn-xray/lighttpd.conf` | Сгенерированная конфигурация lighttpd |
 | `/opt/etc/hrenvpn-xray/update.sh` | Фоновый worker самообновления панели |
+| `/opt/etc/hrenvpn-xray/update-xray.sh` | Фоновый worker обновления Xray core (проверка, загрузка, проверка конфигурации, откат) |
+| `/opt/etc/hrenvpn-xray/backups/xray-*` | Резервные копии бинарника и `04_outbounds.json` перед обновлением Xray (на Giga при нехватке места — в `/tmp/hrenvpn-xray/backups/`) |
 | `/opt/etc/hrenvpn-xray/proxy0-setup.sh` | Автосоздание/настройка подключения `Proxy0` (Xray), bypass-маршрутов и привязки outbounds к WAN |
 | `/opt/etc/hrenvpn-xray/proxy0.uplink` | Сохранённый WAN-uplink для `Proxy0`: `<NDMS-интерфейс> <netdev>` (`600`) |
 | `/opt/etc/hrenvpn-xray/proxy0.ready` | Маркер успешной первичной настройки `Proxy0` (`600`) |
@@ -503,12 +513,14 @@ HRENAVIGATOR/
 ├── VERSION
 ├── .gitignore
 ├── light/
+│   ├── XRAY_VERSION
 │   ├── opt/sbin/xray
 │   ├── opt/etc/init.d/S99xkeen
 │   ├── opt/etc/xray/configs/01_log.json … 06_policy.json
 │   ├── opt/etc/xkeen/*.lst
 │   └── xray/{LICENSE,README.md}
 ├── light-arm64/
+│   ├── XRAY_VERSION
 │   ├── opt/sbin/xray
 │   ├── opt/etc/init.d/S99xkeen
 │   ├── opt/etc/xray/configs/01_log.json … 06_policy.json
@@ -524,6 +536,7 @@ HRENAVIGATOR/
         ├── ip-sync.sh
         ├── sub-refresh.sh
         ├── update.sh
+        ├── update-xray.sh
         ├── keendns-sync.sh
         ├── proxy0-setup.sh
         ├── xray-metrics.json

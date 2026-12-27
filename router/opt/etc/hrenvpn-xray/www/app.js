@@ -29,6 +29,11 @@
     appUpdateFastUntil: 0,
     appUpdateReloading: false,
     updateTimer: null,
+    xrayUpdate: null,
+    xrayUpdateBusy: false,
+    xrayUpdateAction: '',
+    xrayUpdateFastUntil: 0,
+    xrayUpdateTimer: null,
     traffic: { timer: null, busy: false, history: [], last: null, errors: 0 }
   };
 
@@ -143,6 +148,7 @@
     if (S.autoTimer) { clearInterval(S.autoTimer); S.autoTimer = null; }
     if (S.logsTimer) { clearInterval(S.logsTimer); S.logsTimer = null; }
     if (S.updateTimer) { clearInterval(S.updateTimer); S.updateTimer = null; }
+    if (S.xrayUpdateTimer) { clearInterval(S.xrayUpdateTimer); S.xrayUpdateTimer = null; }
     stopTraffic();
   }
 
@@ -152,7 +158,7 @@
       if (!S.authed || document.hidden) return;
       if (S.view === 'servers' && !S.autoTimer) loadServers();
       if (S.view === 'servers' || S.view === 'control') loadStatus(true);
-      if (S.view === 'control') loadAppUpdate(true);
+      if (S.view === 'control') { loadAppUpdate(true); loadXrayUpdate(true); }
     }, 12000);
   }
 
@@ -186,7 +192,7 @@
     }
     if (name === 'servers') { startTraffic(); syncAutoPoll(); }
     else stopTraffic();
-    if (name === 'control') loadAppUpdate();
+    if (name === 'control') { loadAppUpdate(); loadXrayUpdate(); }
     if (name === 'subs') renderSubsManage();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -1090,6 +1096,142 @@
     }
   }
 
+  /* ------------------------------------------------------------ Xray core update */
+
+  function xrayUpdateSourceLabel(u) {
+    if (u.source === 'light') return 'облегчённая сборка HRENAVIGATOR';
+    if (u.source === 'official') return 'официальная сборка XTLS/Xray-core';
+    return '';
+  }
+
+  function xrayUpdateStatusText(u) {
+    if (!u) return 'Статус обновления Xray недоступен.';
+    if (u.running) {
+      if (u.running_kind === 'check') return 'Проверка версии Xray…';
+      return 'Скачивание и установка Xray… Xray будет перезапущен.';
+    }
+    var parts = [];
+    if (u.check_error) parts.push('Не удалось проверить Xray: ' + u.check_error + '.');
+    var cur = u.local_version || '—';
+    if (u.available) {
+      var src = xrayUpdateSourceLabel(u);
+      parts.push('Установлен Xray ' + cur + '. Доступно обновление: ' + (u.target_version || '?') + (src ? ' (' + src + ')' : '') + '.');
+    } else if (u.last_check && !u.check_error) {
+      parts.push('Установлена последняя версия Xray (' + cur + ')' + (u.latest_version && u.latest_version !== cur ? '; официальная последняя: ' + u.latest_version : '') + '.');
+    } else if (!u.last_check) {
+      parts.push('Проверка версии Xray ещё не выполнялась.');
+    }
+    if (u.last_run) {
+      if (u.last_status === 'ok') parts.push('Обновлено ' + fmtTime(u.last_run) + (u.last_to ? ' до ' + u.last_to : '') + '.');
+      else if (u.last_status === 'error') parts.push('Ошибка обновления ' + fmtTime(u.last_run) + (u.last_error ? ': ' + u.last_error : '') + '.');
+    }
+    return parts.join(' ');
+  }
+
+  function renderXrayUpdate() {
+    var u = S.xrayUpdate || {};
+    var verEl = $('xrayUpdateVersion'), st = $('xrayUpdateStatus');
+    if (verEl) verEl.textContent = 'v' + (u.local_version || '—');
+    if (st) {
+      st.textContent = xrayUpdateStatusText(u);
+      st.className = 'auto-status' +
+        ((u.available && !u.running) ? ' is-ok' : '') +
+        (((u.check_error || (u.last_status === 'error' && u.last_run)) && !u.running) ? ' is-bad' : '');
+    }
+    var chk = $('xrayUpdateCheckBtn'), run = $('xrayUpdateRunBtn');
+    if (chk) {
+      chk.disabled = !!S.xrayUpdateBusy || !!u.running;
+      chk.textContent = (S.xrayUpdateBusy && S.xrayUpdateAction === 'check') ? 'Проверяю…' : 'Проверить Xray';
+    }
+    if (run) {
+      run.disabled = !!S.xrayUpdateBusy || !!u.running || !u.available;
+      run.textContent = (u.running && u.running_kind === 'manual') ? 'Обновляю…' : 'Обновить Xray';
+    }
+  }
+
+  async function loadXrayUpdate(silent) {
+    if (!S.authed) return null;
+    try {
+      var d = await api('xray-update');
+      var prev = S.xrayUpdate || {};
+      S.xrayUpdate = d;
+      if (prev.running && !d.running) S.xrayUpdateFastUntil = 0;
+      if (prev.running && !d.running && d.last_run !== (prev.last_run || 0)) {
+        if (d.last_status === 'error') toast('Не удалось обновить Xray: ' + (d.last_error || 'ошибка'), 'err');
+        else if (d.last_status === 'ok') toast('Xray обновлён' + (d.last_to ? ' до ' + d.last_to : ''), 'ok');
+      }
+      renderXrayUpdate();
+      syncXrayUpdatePoll();
+      return d;
+    } catch (e) {
+      if (!silent && !e.unauthorized && !e.network) toast(e.message || 'Не удалось получить статус Xray', 'err');
+      return null;
+    }
+  }
+
+  function syncXrayUpdatePoll() {
+    if (!S.authed) return;
+    var u = S.xrayUpdate || {};
+    var need = !!u.running || (S.xrayUpdateFastUntil > Date.now());
+    if (need && !S.xrayUpdateTimer) {
+      S.xrayUpdateTimer = setInterval(function () {
+        if (S.authed && !document.hidden && S.view === 'control') loadXrayUpdate(true);
+      }, 2500);
+    } else if (!need && S.xrayUpdateTimer) {
+      clearInterval(S.xrayUpdateTimer);
+      S.xrayUpdateTimer = null;
+    }
+  }
+
+  async function checkXrayUpdate() {
+    if (S.xrayUpdateBusy) return;
+    S.xrayUpdateBusy = true;
+    S.xrayUpdateAction = 'check';
+    renderXrayUpdate();
+    try {
+      var d = await api('xray-update/check', { method: 'POST', body: {} });
+      if (d.xray_update) S.xrayUpdate = d.xray_update;
+      if (S.xrayUpdate && S.xrayUpdate.available) toast('Доступно обновление Xray: ' + (S.xrayUpdate.target_version || ''), 'ok');
+      else toast('Xray не требует обновления', 'ok');
+    } catch (e) {
+      if (!e.unauthorized) {
+        toast(e.message || 'Не удалось проверить Xray', 'err');
+        if (e.data && e.data.xray_update) S.xrayUpdate = e.data.xray_update;
+        else { try { S.xrayUpdate = await api('xray-update'); } catch (e2) {} }
+      }
+    } finally {
+      S.xrayUpdateBusy = false;
+      S.xrayUpdateAction = '';
+      renderXrayUpdate();
+      syncXrayUpdatePoll();
+    }
+  }
+
+  async function runXrayUpdate() {
+    if (S.xrayUpdateBusy) return;
+    var u = S.xrayUpdate || {};
+    if (u.running) { toast('Обновление Xray уже выполняется', ''); return; }
+    if (!u.available) { toast('Xray не требует обновления', ''); return; }
+    if (!confirm('Обновить Xray ' + (u.local_version || '') + ' → ' + (u.target_version || '') + '? Xray будет перезапущен, соединение прервётся на несколько секунд.')) return;
+    S.xrayUpdateBusy = true;
+    S.xrayUpdateAction = 'run';
+    renderXrayUpdate();
+    try {
+      var d = await api('xray-update/run', { method: 'POST', body: {} });
+      if (d.xray_update) S.xrayUpdate = d.xray_update;
+      if (S.xrayUpdate) { S.xrayUpdate.running = true; S.xrayUpdate.running_kind = 'manual'; }
+      S.xrayUpdateFastUntil = Date.now() + 180000;
+      toast('Обновление Xray запущено…', 'ok');
+    } catch (e) {
+      if (!e.unauthorized) toast(e.message || 'Не удалось запустить обновление Xray', 'err');
+    } finally {
+      S.xrayUpdateBusy = false;
+      S.xrayUpdateAction = '';
+      renderXrayUpdate();
+      syncXrayUpdatePoll();
+    }
+  }
+
   function renderServers() {
     renderAutoSelect();
     renderSubAuto();
@@ -1425,6 +1567,8 @@
     if ($('appUpdateInterval')) $('appUpdateInterval').addEventListener('change', function () { setAppUpdateInterval(this); });
     if ($('appUpdateCheckBtn')) $('appUpdateCheckBtn').addEventListener('click', function () { checkAppUpdate(); });
     if ($('appUpdateRunBtn')) $('appUpdateRunBtn').addEventListener('click', function () { runAppUpdate(); });
+    if ($('xrayUpdateCheckBtn')) $('xrayUpdateCheckBtn').addEventListener('click', function () { checkXrayUpdate(); });
+    if ($('xrayUpdateRunBtn')) $('xrayUpdateRunBtn').addEventListener('click', function () { runXrayUpdate(); });
     document.addEventListener('change', function (ev) {
       var t = ev.target;
       if (t && t.hasAttribute && t.hasAttribute('data-auto-pick')) {

@@ -725,6 +725,200 @@ hx_app_update_json() { # normalized public app_update status object
         || printf '{"enabled":false,"interval":21600,"local_version":"%s","remote_version":"","available":false,"last_check":0,"check_error":"","last_run":0,"last_status":"","last_error":"","last_trigger":"","last_from":"","last_to":"","running":false,"running_kind":"","now":0,"repo":"%s","branch":"%s","next_check":0}' "$_aulocal" "$HX_APP_REPO" "$HX_APP_BRANCH"
 }
 
+# ---------------------------------------------------------------- Xray core update
+
+hx_xray_update_lock_fresh() {
+    [ -d "$HX_XRAY_UPDATE_LOCK" ] || return 1
+    _xlts=$(cat "$HX_XRAY_UPDATE_LOCK/ts" 2>/dev/null || echo 0)
+    case "$_xlts" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$_xlts" -gt 0 ] || return 1
+    [ $(( $(now_ts) - _xlts )) -le "$HX_XRAY_UPDATE_STALE" ] 2>/dev/null
+}
+
+hx_xray_update_running_kind() { # prints check|manual when an Xray update worker is active
+    hx_xray_update_lock_fresh || return 1
+    _xlkind=$(cat "$HX_XRAY_UPDATE_LOCK/kind" 2>/dev/null | tr -cd 'a-z' | cut -c1-16)
+    [ -n "$_xlkind" ] || _xlkind="update"
+    printf '%s' "$_xlkind"
+    return 0
+}
+
+hx_xray_update_lock_acquire() { # $1 = kind (check|manual); nonblocking with stale cleanup
+    _xlnew="${1:-manual}"
+    _xllk="$HX_XRAY_UPDATE_LOCK"
+    if mkdir "$_xllk" 2>/dev/null; then
+        now_ts > "$_xllk/ts" 2>/dev/null
+        printf '%s' "$_xlnew" > "$_xllk/kind" 2>/dev/null
+        return 0
+    fi
+    _xlts=$(cat "$_xllk/ts" 2>/dev/null || echo 0)
+    case "$_xlts" in ''|*[!0-9]*) _xlts=0 ;; esac
+    if [ "$_xlts" = "0" ] || [ $(( $(now_ts) - _xlts )) -gt "$HX_XRAY_UPDATE_STALE" ] 2>/dev/null; then
+        rm -rf "$_xllk" 2>/dev/null
+        if mkdir "$_xllk" 2>/dev/null; then
+            now_ts > "$_xllk/ts" 2>/dev/null
+            printf '%s' "$_xlnew" > "$_xllk/kind" 2>/dev/null
+            return 0
+        fi
+    fi
+    return 1
+}
+
+hx_xray_update_lock_touch() {
+    [ -d "$HX_XRAY_UPDATE_LOCK" ] && now_ts > "$HX_XRAY_UPDATE_LOCK/ts" 2>/dev/null || true
+}
+
+hx_xray_update_lock_release() {
+    rm -rf "$HX_XRAY_UPDATE_LOCK" 2>/dev/null || true
+}
+
+hx_xray_arch() {
+    _xarch_m=$(uname -m 2>/dev/null || echo "")
+    case "$_xarch_m" in
+        mips|mipsel|mipsle|mips32le) printf 'mipsel' ;;
+        aarch64|arm64|arm64-v8a) printf 'aarch64' ;;
+        *) return 1 ;;
+    esac
+}
+
+hx_xray_version_valid() {
+    printf '%s' "${1:-}" | grep -q '^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$'
+}
+
+hx_xray_ver_gt() { # rc 0 if version $1 > version $2
+    awk -v a="${1:-0.0.0}" -v b="${2:-0.0.0}" 'BEGIN {
+        split(a, x, "."); split(b, y, ".");
+        for (i = 1; i <= 3; i++) {
+            if (x[i] + 0 > y[i] + 0) exit 0;
+            if (x[i] + 0 < y[i] + 0) exit 1;
+        }
+        exit 1;
+    }'
+}
+
+hx_xray_fetch_official_version() { # prints latest XTLS/Xray-core release version (without v)
+    _xoeff=""
+    if command -v curl >/dev/null 2>&1; then
+        _xoeff=$(curl -fsSLI --connect-timeout 8 --max-time 20 -o /dev/null -w '%{url_effective}' "$HX_XRAY_RELEASES_URL" 2>/dev/null) || _xoeff=""
+        [ -n "$_xoeff" ] || _xoeff=$(curl -fsSL --connect-timeout 8 --max-time 25 -o /dev/null -w '%{url_effective}' "$HX_XRAY_RELEASES_URL" 2>/dev/null) || _xoeff=""
+    fi
+    _xover=$(printf '%s' "$_xoeff" | sed 's#/*$##; s#^.*/##; s#^v##')
+    hx_xray_version_valid "$_xover" || return 1
+    printf '%s' "$_xover"
+}
+
+hx_xray_fetch_light_version() { # $1 = arch (mipsel|aarch64) -> version of bundled UPX binary
+    _xarch="$1"
+    _xlight_path="light/XRAY_VERSION"
+    [ "$_xarch" = "aarch64" ] && _xlight_path="light-arm64/XRAY_VERSION"
+    _xlv=$(curl -fsSL --connect-timeout 8 --max-time 20 "$HX_XRAY_RAW_BASE/$_xlight_path" 2>/dev/null | tr -d '\r\n ')
+    hx_xray_version_valid "$_xlv" || return 1
+    printf '%s' "$_xlv"
+}
+
+hx_xray_update_pick() { # sets XRAY_PICK_SOURCE/TARGET/LATEST/ARCH; XRAY_UPDATE_ERR on failure
+    XRAY_PICK_SOURCE=""; XRAY_PICK_TARGET=""; XRAY_PICK_LATEST=""; XRAY_PICK_ARCH=""
+    XRAY_UPDATE_ERR=""
+    _xparch=$(hx_xray_arch 2>/dev/null) || { XRAY_UPDATE_ERR="Неподдерживаемая архитектура роутера"; return 1; }
+    XRAY_PICK_ARCH="$_xparch"
+    _xplatest=$(hx_xray_fetch_official_version 2>/dev/null) || { XRAY_UPDATE_ERR="GitHub недоступен: не удалось узнать последнюю версию Xray"; return 1; }
+    XRAY_PICK_LATEST="$_xplatest"
+    _xpfree=$(df -Pk /opt 2>/dev/null | awk 'NR==2 {print $4}')
+    case "$_xpfree" in ''|*[!0-9]*) _xpfree=0 ;; esac
+    _xpoldkb=0
+    if [ -f "$HX_XRAY_BIN" ]; then
+        _xpoldkb=$(wc -c < "$HX_XRAY_BIN" 2>/dev/null | awk '{print int($1/1024)}')
+        case "$_xpoldkb" in ''|*[!0-9]*) _xpoldkb=0 ;; esac
+    fi
+    if [ $((_xpfree + _xpoldkb)) -ge 40000 ]; then
+        XRAY_PICK_SOURCE="official"
+        XRAY_PICK_TARGET="$_xplatest"
+    else
+        _xplight=$(hx_xray_fetch_light_version "$_xparch" 2>/dev/null) || { XRAY_UPDATE_ERR="Не удалось получить версию облегчённой сборки Xray"; return 1; }
+        XRAY_PICK_SOURCE="light"
+        XRAY_PICK_TARGET="$_xplight"
+    fi
+    return 0
+}
+
+hx_xray_update_check() { # rc 0 ok, 1 fetch error, 2 state save error; result in state.xray_update
+    _xcur=$(hx_xray_version_num 2>/dev/null || true)
+    _xok=0
+    _xerr=""
+    _xavail=false
+    if hx_xray_update_pick; then
+        _xok=1
+        if [ -z "$_xcur" ] || hx_xray_ver_gt "$XRAY_PICK_TARGET" "$_xcur"; then
+            _xavail=true
+        fi
+    else
+        _xerr="${XRAY_UPDATE_ERR:-Не удалось проверить версию Xray}"
+    fi
+    _xts=$(now_ts)
+    _xsaved=0
+    if hx_lock; then
+        if jq --argjson ts "$_xts" --argjson ok "$_xok" --arg latest "$XRAY_PICK_LATEST" \
+            --arg target "$XRAY_PICK_TARGET" --arg source "$XRAY_PICK_SOURCE" --arg arch "$XRAY_PICK_ARCH" \
+            --arg err "$_xerr" --arg avail "$_xavail" '
+            (.xray_update // {}) as $x |
+            (if $ok == 1 then
+                $x + {last_check:$ts, latest_version:$latest, target_version:$target,
+                      source:$source, arch:$arch, available:($avail == "true"), check_error:""}
+             else
+                $x + {last_check:$ts, check_error:$err}
+             end) as $new |
+            .xray_update = $new | .updated = $ts' "$HX_STATE" | hx_state_save; then
+            _xsaved=1
+        fi
+        hx_unlock
+    fi
+    if [ "$_xsaved" != "1" ]; then
+        XRAY_UPDATE_ERR="Не удалось сохранить состояние"
+        return 2
+    fi
+    if [ "$_xok" = "1" ]; then
+        return 0
+    fi
+    XRAY_UPDATE_ERR="$_xerr"
+    return 1
+}
+
+hx_xray_update_json() { # normalized public xray_update status object
+    _xurun=false
+    _xukind=""
+    if _xukind=$(hx_xray_update_running_kind); then
+        _xurun=true
+    else
+        _xukind=""
+    fi
+    _xulocal=$(hx_xray_version_num 2>/dev/null || true)
+    _xuarch=$(hx_xray_arch 2>/dev/null || true)
+    jq -c --arg local "$_xulocal" --arg curarch "$_xuarch" \
+        --argjson running "$_xurun" --arg kind "$_xukind" --argjson now "$(now_ts)" '
+        (.xray_update // {}) as $x |
+        {
+          local_version:$local,
+          latest_version:($x.latest_version // ""),
+          target_version:($x.target_version // ""),
+          source:($x.source // ""),
+          arch:(if ($x.arch // "") != "" then $x.arch else $curarch end),
+          available:($x.available // false),
+          last_check:($x.last_check // 0),
+          check_error:($x.check_error // ""),
+          last_run:($x.last_run // 0),
+          last_status:($x.last_status // ""),
+          last_error:($x.last_error // ""),
+          last_from:($x.last_from // ""),
+          last_to:($x.last_to // ""),
+          last_source:($x.last_source // ""),
+          backup:($x.backup // ""),
+          running:$running,
+          running_kind:$kind,
+          now:$now
+        }' "$HX_STATE" 2>/dev/null \
+        || printf '{"local_version":"%s","latest_version":"","target_version":"","source":"","arch":"%s","available":false,"last_check":0,"check_error":"","last_run":0,"last_status":"","last_error":"","last_from":"","last_to":"","last_source":"","backup":"","running":false,"running_kind":"","now":0}' "$_xulocal" "$_xuarch"
+}
+
 hx_subs_refresh() { # $1 optional subscription id ("" = all); caller holds refresh lock.
     # 0 done (REFRESH_JSON set), 1 no targeting subscriptions, 2 state save failed, 3 state lock busy
     _sr_want="${1:-}"

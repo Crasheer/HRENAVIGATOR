@@ -250,6 +250,40 @@ case "$ROUTE" in
         hx_ok "$(jq -cn --argjson upd "$_au" '{ok:true, app_update:$upd}')"
         exit 0
         ;;
+    xray-update)
+        hx_ok "$(hx_xray_update_json)"
+        exit 0
+        ;;
+    xray-update/check)
+        [ "$METHOD" = "POST" ] || { hx_fail "405 Method Not Allowed" "Используйте POST"; exit 0; }
+        hx_body || { hx_fail "400 Bad Request" "Некорректный запрос"; exit 0; }
+        if hx_xray_update_running_kind >/dev/null 2>&1; then
+            hx_fail "409 Conflict" "Обновление Xray уже выполняется"; exit 0
+        fi
+        hx_xray_update_check; _xrc=$?
+        _xu=$(hx_xray_update_json)
+        if [ "$_xrc" = "0" ]; then
+            hx_log "xray update check local=$(printf '%s' "$_xu" | jq -r '.local_version // ""' 2>/dev/null) target=$(printf '%s' "$_xu" | jq -r '.target_version // ""' 2>/dev/null) latest=$(printf '%s' "$_xu" | jq -r '.latest_version // ""' 2>/dev/null) source=$(printf '%s' "$_xu" | jq -r '.source // ""' 2>/dev/null) available=$(printf '%s' "$_xu" | jq -r '.available // false' 2>/dev/null)"
+            hx_ok "$(jq -cn --argjson upd "$_xu" '{ok:true, xray_update:$upd}')"
+        elif [ "$_xrc" = "2" ]; then
+            hx_fail "500 Internal Server Error" "${XRAY_UPDATE_ERR:-Не удалось сохранить состояние}" "$(jq -cn --argjson upd "$_xu" '{xray_update:$upd}')"
+        else
+            hx_fail "502 Bad Gateway" "${XRAY_UPDATE_ERR:-Не удалось проверить обновление Xray}" "$(jq -cn --argjson upd "$_xu" '{xray_update:$upd}')"
+        fi
+        exit 0
+        ;;
+    xray-update/run)
+        [ "$METHOD" = "POST" ] || { hx_fail "405 Method Not Allowed" "Используйте POST"; exit 0; }
+        hx_body || { hx_fail "400 Bad Request" "Некорректный запрос"; exit 0; }
+        if ! hx_xray_update_lock_acquire manual; then
+            hx_fail "409 Conflict" "Обновление Xray уже выполняется"; exit 0
+        fi
+        ( /opt/bin/env -i PATH="/opt/bin:/opt/sbin:/usr/bin:/bin:/usr/sbin:/sbin" HOME=/root HX_XRAY_UPDATE_LOCK_HELD=1 /opt/etc/hrenvpn-xray/update-xray.sh install >/dev/null 2>&1 & )
+        hx_log "xray update requested by $HX_SESSION_USER"
+        _xu=$(hx_xray_update_json)
+        hx_ok "$(jq -cn --argjson upd "$_xu" '{ok:true, started:true, xray_update:$upd}')"
+        exit 0
+        ;;
     servers)
         stale=$(hx_active_stale)
         aprog='null'

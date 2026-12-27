@@ -299,6 +299,18 @@
         </div>
       </div>
 
+      <div class="card auto-card" id="xrayUpdateCard">
+        <div class="auto-main">
+          <div class="eyebrow">Обновление Xray</div>
+          <div class="auto-title">Xray-core <span id="xrayUpdateVersion">—</span></div>
+          <div class="auto-status" id="xrayUpdateStatus">Проверка версии Xray…</div>
+        </div>
+        <div class="auto-controls">
+          <button class="btn btn-outline btn-sm" id="xrayUpdateCheckBtn" type="button">Проверить Xray</button>
+          <button class="btn btn-lime btn-sm" id="xrayUpdateRunBtn" type="button" disabled>Обновить Xray</button>
+        </div>
+      </div>
+
       <div class="card">
         <h3 class="card-title">Провайдер для Xray (uplink)</h3>
         <p class="muted">Интерфейс, через который Xray подключается к VLESS-серверам (в авто-профиле — ко всем его VLESS outbounds). Если оставить «Авто», используется маршрут роутера по умолчанию (сейчас это может быть туннель/WireGuard).</p>

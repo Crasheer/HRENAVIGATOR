@@ -55,6 +55,13 @@ HX_APP_TARBALL_URL="https://github.com/$HX_APP_REPO/archive/refs/heads/$HX_APP_B
 HX_APP_UPDATE_LOCK="$HX_RUN/app-update.lock"
 HX_APP_UPDATE_STALE="${HX_APP_UPDATE_STALE:-900}"
 
+# Xray core updates (official XTLS/Xray-core releases + HRENAVIGATOR light bundles).
+HX_XRAY_RELEASES_URL="https://github.com/XTLS/Xray-core/releases/latest"
+HX_XRAY_ZIP_BASE="https://github.com/XTLS/Xray-core/releases/download"
+HX_XRAY_RAW_BASE="https://raw.githubusercontent.com/$HX_APP_REPO/$HX_APP_BRANCH"
+HX_XRAY_UPDATE_LOCK="$HX_RUN/xray-update.lock"
+HX_XRAY_UPDATE_STALE="${HX_XRAY_UPDATE_STALE:-900}"
+
 mkdir -p "$HX_RUN" "$HX_SESS_DIR" "$HX_LOG_DIR" "$HX_BACKUPS" 2>/dev/null
 chmod 700 "$HX_RUN" "$HX_SESS_DIR" 2>/dev/null
 
