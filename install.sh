@@ -92,10 +92,16 @@ resolve_source() {
     SRC="$_find"
 }
 
-install_packages() { # $1 = space-separated Entware package names (empty = nothing to do)
+install_packages() { # $1 = space-separated Entware package names, [$2 = install|upgrade]
     [ -n "${1:-}" ] || return 0
     command -v opkg >/dev/null 2>&1 || die "opkg not found: install Entware on the router first"
-    say "-- Installing Entware packages:$1"
+    _hx_action="${2:-install}"
+    case "$_hx_action" in upgrade) ;; *) _hx_action="install" ;; esac
+    if [ "$_hx_action" = "upgrade" ]; then
+        say "-- Upgrading Entware packages:$1"
+    else
+        say "-- Installing Entware packages:$1"
+    fi
     # Some Keenetic routers resolve AAAA records but have no working IPv6.
     # opkg invokes wget; put a temporary IPv4-only wget wrapper first in PATH.
     _hx_saved_path="$PATH"
@@ -111,10 +117,10 @@ install_packages() { # $1 = space-separated Entware package names (empty = nothi
     fi
     opkg update >/dev/null 2>&1 || warn "opkg update reported errors, continuing"
     # shellcheck disable=SC2086
-    if ! opkg install $1; then
+    if ! opkg "$_hx_action" $1; then
         [ -n "$_hx_w4dir" ] && rm -rf "$_hx_w4dir" 2>/dev/null
         PATH="$_hx_saved_path"; export PATH
-        die "opkg install failed:$1"
+        die "opkg $_hx_action failed:$1"
     fi
     [ -n "$_hx_w4dir" ] && rm -rf "$_hx_w4dir" 2>/dev/null
     PATH="$_hx_saved_path"; export PATH
@@ -148,6 +154,19 @@ ensure_dependencies() {
         || die "PHP curl extension missing (opkg install php8-mod-curl)"
     printf '%s\n' "$_mods" | grep -q '^sodium$' \
         || die "PHP sodium extension missing (opkg install php8-mod-sodium or libsodium/php8-mod-sodium)"
+
+    # Entware curl can be newer than a pre-existing libcurl (for example curl
+    # 8.23 with libcurl 8.15 -> undefined symbol curl_multi_get_offt). Upgrade
+    # libcurl/nghttp2 and curl when curl fails to start.
+    if [ -x "$CURL" ] && ! "$CURL" --version >/dev/null 2>&1; then
+        say "-- Repairing curl/libcurl mismatch..."
+        install_packages "libcurl libnghttp2" upgrade
+        if ! "$CURL" --version >/dev/null 2>&1; then
+            install_packages "curl ca-bundle" upgrade
+        fi
+        "$CURL" --version >/dev/null 2>&1 \
+            || die "curl still fails to start; run 'opkg update && opkg upgrade libcurl' manually"
+    fi
 }
 
 # XKeen's default 03_inbounds.json has only the redirect inbound on 1181;
