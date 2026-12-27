@@ -2,7 +2,7 @@
 # hrenvpn-xray: Xray config generation, validation, apply, probe, ping.
 # Sourced by api.sh after lib.sh.
 
-# ---------------------------------------------------------------- outbound builder
+# ---------------------------------------------------------------- outbound builde
 
 hx_uplink_iface() { # echoes configured uplink netdev (validated) or empty
     _if=$(jq -r '.uplink_iface // ""' "$HX_STATE" 2>/dev/null)
@@ -21,9 +21,9 @@ hx_uplink_iface() { # echoes configured uplink netdev (validated) or empty
 }
 
 # --- DNS resolution for outbound server addresses ----------------------------
-# Xray resolves the flat "settings.address" domain through the router resolver
+# Xray resolves the flat "settings.address" domain through the router resolve
 # (/etc/resolv.conf -> 127.0.0.1). When Keenetic Proxy0 is the default route
-# and is being reordered/toggled, that resolver path can transiently loop or
+# and is being reordered/toggled, that resolver path can transiently loop o
 # fail, which broke both fresh panel probes and new Xray connections to Fin.
 # Resolve over the configured uplink (DoH via ppp0/ppp1) and pin the IPv4 in
 # the temporary probe / applied outbound; SNI and Host stay the original domain.
@@ -110,7 +110,7 @@ hx_build_outbound() { # $1 = descriptor JSON [$2 = resolved IPv4 override] -> ou
         {
             tag: "proxy",
             protocol: "vless",
-            # Xray-core 26.12.22 removed the single-user "vnext" form for
+            # Xray-core 26.12.22 removed the single-user "vnext" form fo
             # VLESS outbounds; use flat settings (address/port/id/flow).
             settings: ({
                 address: (($addr // "") | if . != "" then . else $d.host end),
@@ -196,7 +196,7 @@ hx_auto_valid() { # stdin: sparse auto config; rc 0 if usable balancer config
 
 # ---------------------------------------------------------------- Xray test
 
-hx_make_test_dir() { # $1 = outbounds file [$2 = optional auto extra file]; echoes temp dir
+hx_make_test_dir() { # $1 = outbounds file [$2 = optional auto extra file]; echoes temp di
     td=$(mktemp -d /tmp/hxcfg.XXXXXX) || return 1
     for f in "$HX_XRAY_CFG"/*.json; do
         [ -f "$f" ] || continue
@@ -333,6 +333,43 @@ hx_fetch_auto_config() { # $1 = url; sets SUB_AUTO_FILE (JSON array) or returns 
 }
 
 hx_fetch_cleanup() { rm -f "$HX_RUN/sub.$$.txt" "${SUB_AUTO_FILE:-}" "$HX_RUN/auto.$$.raw" "$HX_RUN/auto.$$.err"; }
+
+hx_router_heartbeat() {
+    # Best-effort heartbeat to the admin panel.  The panel shows route
+    # presence/port separately from phone clients using the router HWID.
+    [ -f "$HX_STATE" ] || return 0
+    command -v curl >/dev/null 2>&1 || return 0
+    command -v jq >/dev/null 2>&1 || return 0
+    _hb_hwid=$(hx_router_hwid 2>/dev/null)
+    [ -n "$_hb_hwid" ] || return 0
+    _hb_active=$(jq -r '(.active_server // "") | tostring' "$HX_STATE" 2>/dev/null)
+    _hb_port=$(jq -r '(.applied.port // 0) | tostring' "$HX_STATE" 2>/dev/null)
+    case "$_hb_port" in ''|*[!0-9]*) _hb_port=0 ;; esac
+    _hb_mode=$(jq -r '(.applied.mode // .applied.kind // "") | tostring' "$HX_STATE" 2>/dev/null)
+    _hb_server=$(jq -r '(.applied.name // "") | tostring' "$HX_STATE" 2>/dev/null | tr '\r\n\t' '   ' | cut -c1-120)
+    _hb_ports=$(jq -c --arg id "$_hb_active" '
+        [.subscriptions[]?.servers[]? | select((.id // "") == $id)][0] as $srv |
+        if ($srv.kind // "") == "auto" and ($srv.config.outbounds | type) == "array" then
+          ([$srv.config.outbounds[]? |
+            select(type == "object" and (.protocol // "") == "vless") |
+            (.settings.port // empty) |
+            (if type == "number" then . elif type == "string" then (tonumber? // empty) else empty end)] |
+            map(select(. > 0 and . <= 65535)) | unique)
+        else [] end' "$HX_STATE" 2>/dev/null)
+    case "$_hb_ports" in \[*\]) ;; *) _hb_ports="[]" ;; esac
+    _hb_run=0
+    pidof xray >/dev/null 2>&1 && _hb_run=1
+    _hb_osv=$(hx_router_os_version 2>/dev/null || true)
+    _hb_payload=$(jq -cn --argjson port "$_hb_port" --argjson ports "$_hb_ports" \
+        --argjson xray_running "$_hb_run" --arg mode "$_hb_mode" --arg server "$_hb_server" \
+        '{port:$port, ports:$ports, xray_running:$xray_running, mode:$mode, server:$server}' 2>/dev/null) || return 0
+    curl -4 -sS --connect-timeout 3 --max-time 5 -A "$HX_SUB_UA" \
+        -H "X-HWID: $_hb_hwid" -H "X-Device-OS: $HX_DEVICE_OS" \
+        -H "X-Ver-OS: $_hb_osv" -H "X-Device-Model: $HX_DEVICE_MODEL" \
+        -H "Content-Type: application/json" -X POST --data "$_hb_payload" \
+        "$HX_HEARTBEAT_URL" >/dev/null 2>&1 || true
+    return 0
+}
 
 hx_parse_links() { # $1 = links file -> JSONL descriptors
     awk -f "$HX_DIR/vless_parse.awk" "$1" | while IFS= read -r line; do
@@ -1071,7 +1108,7 @@ hx_xkeen_action() { # $1 start|stop|restart; sets XKEEN_OUT; returns 0 on verifi
     return 0
 }
 
-# ---------------------------------------------------------------- apply server
+# ---------------------------------------------------------------- apply serve
 
 hx_apply_server() { # $1 = server id; assumes state lock held. sets APPLY_OUT
     id="$1"
@@ -2005,7 +2042,7 @@ hx_health_tick() { # one availability check; starts failover speedtest when acti
     if [ "$_ht_can" = "1" ]; then
         _ht_failover_ts="$_ht_now"
         hx_log "health failover trigger active=$_ht_active candidates=$_ht_cand"
-        hx_health_start_failover
+        hx_health_start_failove
     else
         _ht_failover_ts="$_ht_prev_failover"
         if [ "$_ht_fail" -eq 1 ]; then

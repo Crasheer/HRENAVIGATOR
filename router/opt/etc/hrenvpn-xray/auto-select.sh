@@ -12,6 +12,9 @@ esac
 . /opt/etc/hrenvpn-xray/lib.sh
 . /opt/etc/hrenvpn-xray/ops.sh
 
+# Heartbeat runs every cron minute even when auto-selection is not due.
+hx_router_heartbeat || true
+
 alock="$HX_RUN/auto-select.lock"
 if mkdir "$alock" 2>/dev/null; then
     now_ts > "$alock/ts" 2>/dev/null
