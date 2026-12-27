@@ -5,15 +5,17 @@
 #   interface Proxy0
 #       description Xray
 #       security-level public
-#       ip global <priority below the WAN provider>
+#       ip global <manual priority; default = WAN provider priority - 1>
 #       proxy protocol socks5
 #       proxy upstream 127.0.0.1 1182
 #       up
 #
-# The provider uplink stays the primary (default) connection: Proxy0 gets a
-# priority one lower than the detected WAN interface (e.g. 699 for provider
-# priority 700), and an existing Proxy0 priority below the provider is kept.
-# The router graph uses "Xray / Proxy0" while the provider remains default.
+# On first setup Proxy0 gets a priority one lower than the detected WAN
+# interface (e.g. 699 for provider priority 700), so the provider stays the
+# default connection by default. Any existing positive Proxy0 priority is
+# kept as is: if the user makes Xray primary in Keenetic "Connection
+# priorities", proxy0-setup.sh never resets it back to backup.
+# The router graph uses "Xray / Proxy0" while Proxy0 carries traffic.
 #
 # Proxy0 is what makes the router graph show "Xray / Proxy0" instead of the
 # provider uplink. The "proxy" NDMS component may be absent on a fresh router:
@@ -427,9 +429,10 @@ if [ "$(cat "$PX_UPLINK_FILE" 2>/dev/null)" != "$_ndms $_netdev" ]; then
     px_say "WAN uplink: $_ndms ($_netdev)"
 fi
 
-# The provider uplink must stay the primary (default) connection. Proxy0 gets
-# the next lower priority; if it already has any priority below the provider
-# (for example after manual tuning in the Keenetic UI), keep it as is.
+# Proxy0 gets the provider priority - 1 only when it has no priority yet.
+# Any existing positive priority is preserved: the user may deliberately set
+# Proxy0 (Xray) primary in Keenetic "Connection priorities" and the cron script
+# must not reset it to backup on the next minute.
 _provider_prio=$(printf '%s' "$_ifs" | jq -r --arg n "$_ndms" '.[$n].priority // 0' 2>/dev/null)
 case "$_provider_prio" in ''|*[!0-9]*) _provider_prio=0 ;; esac
 _px_priority=""
@@ -648,8 +651,8 @@ if [ "$_px_failed" = "0" ]; then
     _px_cur_prio=$(printf '%s\n' "$_px_block" | awk '$1 == "ip" && $2 == "global" { print $3; exit }')
     case "$_px_cur_prio" in ''|*[!0-9]*) _px_cur_prio="" ;; esac
     if [ -n "$_px_priority" ]; then
-        if [ -n "$_px_cur_prio" ] && [ "$_px_cur_prio" -ge 1 ] && [ "$_px_cur_prio" -lt "$_provider_prio" ]; then
-            # Already below the provider: respect manual priority tuning.
+        if [ -n "$_px_cur_prio" ] && [ "$_px_cur_prio" -ge 1 ]; then
+            # Respect any manual priority, including Xray selected as primary.
             _px_effective_prio="$_px_cur_prio"
         else
             px_apply "interface Proxy0 ip global $_px_priority" || _px_failed=1
@@ -692,7 +695,7 @@ if [ "$_px_changed" = "1" ] || [ ! -f "$PX_READY_MARK" ]; then
         printf '%s\n' 'v1' > "$PX_READY_MARK" 2>/dev/null || true
         chmod 600 "$PX_READY_MARK" 2>/dev/null || true
         if [ "$_px_changed" = "1" ]; then
-            px_say "Proxy0 configured (socks5 127.0.0.1:$PX_SOCKS_PORT, priority ${_px_effective_prio:-none}, provider $_ndms priority $_provider_prio remains primary)"
+            px_say "Proxy0 configured (socks5 127.0.0.1:$PX_SOCKS_PORT, priority ${_px_effective_prio:-none}; provider $_ndms priority $_provider_prio; manual priority is preserved)"
         fi
     else
         px_issue "configuration save failed after Proxy0 update"
@@ -752,10 +755,6 @@ fi
 
 if [ "$_pstate" != "up" ] || [ "$_player4" != "running" ]; then
     px_issue "Proxy0 is not ready (state=${_pstate:-?}, link=${_plink:-?}, ipv4=${_player4:-?}, default=${_pdefault:-?})"
-elif [ "$_pdefault" = "true" ]; then
-    px_issue "Proxy0 became the default route; provider $_ndms must stay primary (priority=$_provider_prio, Proxy0 priority=${_px_effective_prio:-existing})"
-elif [ "$_prov_default" != "true" ]; then
-    px_issue "provider $_ndms is not the default route (defaultgw=$_prov_default, Proxy0 defaultgw=$_pdefault)"
 else
     rm -f "$PX_WARN_TS" 2>/dev/null || true
 fi
