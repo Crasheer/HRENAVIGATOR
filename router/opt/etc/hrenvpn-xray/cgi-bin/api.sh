@@ -484,6 +484,20 @@ case "$ROUTE" in
         printf '%s\n' manual > "$HX_RUN/sub-refresh.lock/kind" 2>/dev/null
         hx_subs_refresh "$want"; rc=$?
         hx_refresh_lock_release
+        if [ "$rc" = "0" ] && [ -z "$want" ] && [ -n "$REFRESH_JSON" ]; then
+            _mnow=$(now_ts)
+            _msum=$(hx_sub_auto_sum "$REFRESH_JSON" "$_mnow")
+            if [ -n "$_msum" ]; then
+                _mst=$(printf '%s' "$_msum" | jq -r '.last_status // "error"' 2>/dev/null)
+                _mretry=$(hx_sub_auto_retry_at "$_mst")
+                if hx_lock; then
+                    jq --argjson sum "$_msum" --argjson retry "$_mretry" '
+                        .sub_auto = ((.sub_auto // {}) + $sum + {last_trigger:"manual", retry_at:$retry, run_requested:0})' \
+                        "$HX_STATE" | hx_state_save || true
+                    hx_unlock
+                fi
+            fi
+        fi
         case "$rc" in
             0) hx_log "subscription refresh done"; hx_ok "$REFRESH_JSON" ;;
             1) hx_fail "404 Not Found" "Подписка не найдена" ;;

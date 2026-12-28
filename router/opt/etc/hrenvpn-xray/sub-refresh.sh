@@ -37,38 +37,27 @@ if [ "$rc" = "3" ]; then
     exit 0
 fi
 
+_now=$(now_ts)
 _sum=""
 if [ "$rc" = "0" ] && [ -n "$REFRESH_JSON" ]; then
-    _sum=$(printf '%s' "$REFRESH_JSON" | jq -c '
-        (.results // []) as $r |
-        ($r | map(select(.ok == true)) | length) as $ok |
-        ($r | map(select(.ok != true)) | length) as $fail |
-        ($r | map(select(.ok != true) | (.error // "ошибка обновления")) | unique | join("; ") | .[0:300]) as $err |
-        {
-          last_status: (if $fail == 0 and $ok > 0 then "ok"
-                        elif $ok > 0 then "partial"
-                        elif ($r | length) == 0 then "empty"
-                        else "error" end),
-          last_error: $err,
-          last_ok: $ok,
-          last_fail: $fail,
-          last_total: ($r | length),
-          last_run: (.ts // 0)
-        }' 2>/dev/null)
+    _sum=$(hx_sub_auto_sum "$REFRESH_JSON" "$_now")
 fi
-if [ -z "$_sum" ]; then
+if [ -z "$_sum" ] || [ "$rc" != "0" ]; then
     _emsg=$(printf '%s' "$REFRESH_JSON" | jq -r '.error // ""' 2>/dev/null)
     [ -n "$_emsg" ] || _emsg="Не удалось обновить подписки"
     _emsg=$(printf '%s' "$_emsg" | tr '\r\n' '  ' | cut -c1-300)
-    _sum=$(jq -cn --arg e "$_emsg" --argjson total "$subcnt" --argjson ts "$(now_ts)" \
+    _sum=$(jq -cn --arg e "$_emsg" --argjson total "$subcnt" --argjson ts "$_now" \
         '{last_status:"error", last_error:$e, last_ok:0, last_fail:$total, last_total:$total, last_run:$ts}')
 fi
+_st=$(printf '%s' "$_sum" | jq -r '.last_status // "error"' 2>/dev/null)
+_retry=$(hx_sub_auto_retry_at "$_st")
 
 save_ok=0
 if [ -n "$_sum" ] && hx_lock; then
-    if jq --argjson sum "$_sum" --argjson sreq "$start_req" '
+    if jq --argjson sum "$_sum" --argjson sreq "$start_req" --argjson retry "$_retry" '
         .sub_auto = ((.sub_auto // {}) + $sum + {
           last_trigger: (if $sreq > 0 then "requested" else "schedule" end),
+          retry_at: $retry,
           run_requested: (if ((.sub_auto.run_requested // 0) > 0 and (.sub_auto.run_requested // 0) != $sreq) then .sub_auto.run_requested else 0 end)
         })' "$HX_STATE" | hx_state_save; then
         save_ok=1
@@ -77,7 +66,6 @@ if [ -n "$_sum" ] && hx_lock; then
 fi
 hx_refresh_lock_release
 
-_st=$(printf '%s' "$_sum" | jq -r '.last_status // "error"' 2>/dev/null)
 _ok=$(printf '%s' "$_sum" | jq -r '.last_ok // 0' 2>/dev/null)
 _fail=$(printf '%s' "$_sum" | jq -r '.last_fail // 0' 2>/dev/null)
 hx_log "subscription auto refresh done status=$_st ok=$_ok fail=$_fail saved=$save_ok"

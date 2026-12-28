@@ -246,7 +246,8 @@ hx_fetch_sub() { # $1 = url; sets SUB_FILE, SUB_ERR, SUB_HTTP
             -o "$raw" -w '%{http_code}' "$url" 2>"$errf") || true
         [ -n "$code" ] || code="000"
         SUB_HTTP="$code"
-        sz=$(wc -c < "$raw" 2>/dev/null || echo 0)
+        sz=0
+        [ -f "$raw" ] && sz=$(wc -c < "$raw" 2>/dev/null || echo 0)
         if [ "$code" = "200" ] && [ "$sz" -gt 0 ]; then break; fi
         case "$code" in
             404|401|403) break ;;
@@ -503,6 +504,8 @@ hx_summary_json() { # $1 = links file, $2 = servers json -> summary object
 # ---------------------------------------------------------------- subscription refresh
 
 HX_REFRESH_STALE="${HX_REFRESH_STALE:-900}"
+# After a failed/partial auto refresh, retry soon instead of waiting the full interval.
+HX_SUB_RETRY="${HX_SUB_RETRY:-300}"
 
 hx_refresh_lock_acquire() { # nonblocking lock shared by manual and cron subscription refresh
     _rl="$HX_RUN/sub-refresh.lock"
@@ -533,6 +536,37 @@ hx_sub_auto_interval() {
     printf '%s' "$_iv"
 }
 
+hx_sub_auto_sum() { # $1 = REFRESH_JSON, $2 = fallback timestamp -> summary JSON or empty
+    printf '%s' "${1:-}" | jq -c --argjson fb "${2:-0}" '
+        (.results // []) as $r |
+        ($r | map(select(.ok == true)) | length) as $ok |
+        ($r | map(select(.ok != true)) | length) as $fail |
+        ($r | map(select(.ok != true) | (.error // "ошибка обновления")) | unique | join("; ") | .[0:300]) as $rerr |
+        (.error // "") as $top |
+        (if $rerr != "" then $rerr else ($top | .[0:300]) end) as $err |
+        {
+          last_status: (if $fail == 0 and $ok > 0 then "ok"
+                        elif $ok > 0 then "partial"
+                        elif ($r | length) == 0 and $top == "" then "empty"
+                        else "error" end),
+          last_error: $err,
+          last_ok: $ok,
+          last_fail: $fail,
+          last_total: ($r | length),
+          last_run: ((.ts // 0) as $t | if ($t | type) == "number" and $t > 0 then $t else $fb end)
+        }' 2>/dev/null
+}
+
+hx_sub_auto_retry_at() { # $1 = last_status -> 0 for ok, otherwise now + retry delay
+    case "${1:-}" in
+        ok) printf '0' ;;
+        *)
+            _n=$(now_ts)
+            printf '%s' "$((_n + HX_SUB_RETRY))"
+            ;;
+    esac
+}
+
 hx_sub_auto_due() { # rc 0 if automatic subscription refresh is enabled and due
     _en=$(jq -r '.sub_auto.enabled // false' "$HX_STATE" 2>/dev/null)
     [ "$_en" = "true" ] || return 1
@@ -542,6 +576,12 @@ hx_sub_auto_due() { # rc 0 if automatic subscription refresh is enabled and due
     _req=$(jq -r '.sub_auto.run_requested // 0' "$HX_STATE" 2>/dev/null)
     case "$_req" in ''|*[!0-9]*) _req=0 ;; esac
     [ "$_req" -gt 0 ] && return 0
+    _retry=$(jq -r '.sub_auto.retry_at // 0' "$HX_STATE" 2>/dev/null)
+    case "$_retry" in ''|*[!0-9]*) _retry=0 ;; esac
+    if [ "$_retry" -gt 0 ]; then
+        [ "$(now_ts)" -ge "$_retry" ]
+        return $?
+    fi
     _last=$(jq -r '.sub_auto.last_run // 0' "$HX_STATE" 2>/dev/null)
     case "$_last" in ''|*[!0-9]*) _last=0 ;; esac
     [ "$_last" -gt 0 ] || return 0
@@ -568,6 +608,7 @@ hx_sub_auto_json() { # normalized public sub_auto status object for /servers and
         ($a.interval // 21600) as $iv |
         ($a.last_run // 0) as $lr |
         ($a.run_requested // 0) as $req |
+        ($a.retry_at // 0) as $ra |
         ([3600,10800,21600,43200,86400] | index($a.interval // 21600) != null) as $iv_ok |
         {
           enabled:$en,
@@ -579,17 +620,19 @@ hx_sub_auto_json() { # normalized public sub_auto status object for /servers and
           last_ok:($a.last_ok // 0),
           last_fail:($a.last_fail // 0),
           last_total:($a.last_total // 0),
+          retry_at:$ra,
           run_requested:$req,
           running:$running,
           running_kind:$running_kind,
           now:$now,
           next_run:(if ($en and ((.subscriptions // []) | length) > 0) then
                       (if $req > 0 then $now
+                       elif $ra > 0 then $ra
                        elif $lr > 0 then ($lr + (if $iv_ok then $iv else 21600 end))
                        else $now end)
                     else 0 end)
         }' "$HX_STATE" 2>/dev/null \
-        || printf '%s' '{"enabled":false,"interval":21600,"last_run":0,"last_status":"","last_error":"","last_trigger":"","last_ok":0,"last_fail":0,"last_total":0,"run_requested":0,"running":false,"running_kind":"","now":0,"next_run":0}'
+        || printf '%s' '{"enabled":false,"interval":21600,"last_run":0,"last_status":"","last_error":"","last_trigger":"","last_ok":0,"last_fail":0,"last_total":0,"retry_at":0,"run_requested":0,"running":false,"running_kind":"","now":0,"next_run":0}'
 }
 
 # ---------------------------------------------------------------- panel self-update (GitHub)
