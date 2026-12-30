@@ -438,6 +438,42 @@
     if (S.traffic.timer) { clearInterval(S.traffic.timer); S.traffic.timer = null; }
   }
 
+  // Build graph points from the server 3-minute history (ages relative to the
+  // response time) so the chart is already filled when the page opens. When
+  // the server history is unavailable or stale, keep the live point moving.
+  function trafficPointsFrom(d, now) {
+    var win = 185000;
+    var pts = [];
+    var raw = (d && Object.prototype.toString.call(d.history) === '[object Array]') ? d.history : [];
+    for (var i = 0; i < raw.length; i++) {
+      var h = raw[i];
+      if (!h || typeof h !== 'object') continue;
+      if (typeof h.age !== 'number' || typeof h.rx_bps !== 'number' || typeof h.tx_bps !== 'number') continue;
+      var age = h.age;
+      var rxv = h.rx_bps;
+      var txv = h.tx_bps;
+      if (!isFinite(age) || age < 0 || age > 185 || !isFinite(rxv) || !isFinite(txv)) continue;
+      pts.push({ t: now - age * 1000, rx: Math.max(0, rxv), tx: Math.max(0, txv) });
+    }
+    pts.sort(function (a, b) { return a.t - b.t; });
+    var liveRx = Math.max(0, Number(d && d.rx_bps) || 0);
+    var liveTx = Math.max(0, Number(d && d.tx_bps) || 0);
+    if (!pts.length || now - pts[pts.length - 1].t > 4500) {
+      pts.push({ t: now, rx: liveRx, tx: liveTx });
+    }
+    var out = [];
+    for (var j = 0; j < pts.length; j++) {
+      if (pts[j].t < now - win) continue;
+      if (out.length && Math.abs(out[out.length - 1].t - pts[j].t) < 1) {
+        out[out.length - 1] = pts[j];
+      } else {
+        out.push(pts[j]);
+      }
+    }
+    if (out.length > 200) out.splice(0, out.length - 200);
+    return out;
+  }
+
   async function loadTraffic() {
     if (S.traffic.busy || !S.authed || document.hidden || S.view !== 'servers') return;
     S.traffic.busy = true;
@@ -451,14 +487,7 @@
       }
       var now = Date.now();
       S.traffic.last = d;
-      S.traffic.history.push({
-        t: now,
-        rx: Number(d.rx_bps) || 0,
-        tx: Number(d.tx_bps) || 0
-      });
-      var cutoff = now - 185000;
-      while (S.traffic.history.length && S.traffic.history[0].t < cutoff) S.traffic.history.shift();
-      if (S.traffic.history.length > 200) S.traffic.history.splice(0, S.traffic.history.length - 200);
+      S.traffic.history = trafficPointsFrom(d, now);
       renderTraffic();
       drawTraffic();
     } catch (e) {

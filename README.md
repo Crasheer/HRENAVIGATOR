@@ -46,7 +46,7 @@
   - после успешного обновления до `26.12.22+` график автоматически переходит на точные счётчики `Xray / туннель`.
 - **Диагностика**
   - фоновая отправка heartbeat в админ-панель (`POST /api/router/heartbeat` при каждом запуске `auto-select.sh`): активный режим, текущий outbound-порт и состояние Xray; админка показывает роутер отдельно от телефонов (синяя мигающая точка и порт); при недоступности панели heartbeat завершается молча и не влияет на работу роутера;
-  - график скорости активного соединения: на Xray `26.12.22+` — точные счётчики StatsService по VLESS-outbound’ам активного сервера/Auto (`Xray / туннель`, `/opt/etc/xray/configs/08_hx_metrics.json`); на старых ядрах Xray (например, `26.2.6`) счётчик downlink обновляется только при закрытии соединения, поэтому график автоматически использует живые счётчики WAN-интерфейса (`WAN / <iface>`, например `WAN / ppp0`); в крайнем случае — `Proxy0`;
+  - график скорости активного соединения: на Xray `26.12.22+` — точные счётчики StatsService по VLESS-outbound’ам активного сервера/Auto (`Xray / туннель`, `/opt/etc/xray/configs/08_hx_metrics.json`); на старых ядрах Xray (например, `26.2.6`) счётчик downlink обновляется только при закрытии соединения, поэтому график автоматически использует живые счётчики WAN-интерфейса (`WAN / <iface>`, например `WAN / ppp0`); в крайнем случае — `Proxy0`; история за последние 3 минуты собирается фоновым сэмплером `traffic-sampler.sh` и сразу подгружается при открытии страницы — график не начинается с нуля (с версии `1.4.14`);
   - автоматическое создание и настройка `Proxy0` при установке (при первичном создании приоритет ниже провайдера, чтобы провайдер оставался основным по умолчанию); ручной приоритет `Proxy0` из веб-интерфейса Keenetic сохраняется, в том числе если Xray выбран основным подключением; на роутерах, где ещё нет компонента NDMS `proxy`, он ставится один раз с перезагрузкой;
   - выбор uplink-интерфейса для Xray: список строится динамически из реальных сетевых интерфейсов роутера (`/sys/class/net`, кроме `lo`) с подписями NDMS (описание, тип, IPv4, состояние, маршрут по умолчанию), поэтому на каждом роутере видны свои интерфейсы провайдера (`wan`, `lte_br1`, `ppp0`, `eth*` и т. д.), а не фиксированный набор (с версии `1.4.13`);
   - просмотр логов Xray и панели;
@@ -70,6 +70,7 @@
 - Тест скорости идёт через туннель выбранного сервера: основной источник — `speed.cloudflare.com`, при ошибке/`429` автоматически используются резервные `httpbin.org` и `speedtest.selectel.ru`. Это защищает ручной тест и автовыбор от лимитов Cloudflare при частых проверках (начиная с версии `1.1.0`).
 - Xray outbounds привязываются к реальному сетевому интерфейсу WAN (`sockopt.interface`). Это не даёт собственному трафику Xray уйти в `Proxy0` и зациклиться, если трафик направлен через `Proxy0` политикой или резервом. `proxy0-setup.sh` синхронизирует `.uplink_iface` в `state.json` и `sockopt.interface` в outbounds с фактическим WAN netdev, даже если старое значение указывает на другой существующий интерфейс (например, `eth4` вместо `eth3`; с версии `1.4.4`). При первичном создании `Proxy0` получает приоритет ниже провайдера; если пользователь вручную меняет приоритет `Proxy0` в Keenetic (например, делает Xray основным), `proxy0-setup.sh` сохраняет выбранный приоритет и не возвращает его в резерв (с версии `1.4.3`).
 - Список uplink-интерфейсов в панели формируется на роутере при каждом `GET /status`: backend перечисляет netdev из `/sys/class/net` (кроме `lo`), берёт IPv4/состояние из системы и сопоставляет их с интерфейсами NDMS из локального RCI (`/rci/show/interface`) по IPv4 и именованию (`WireguardN` → `nwgN`, `UsbLteN`/`UsbQmiN`/`UsbModemN` → `lte_brN`, `PPPoEN` → `pppN`); если RCI недоступен, выводятся хотя бы имена netdev. `POST /uplink` принимает только существующий интерфейс из `/sys/class/net` (не `lo`) либо `""`/`auto`. С версии `1.4.13` в селекторе видны все интерфейсы конкретного роутера (например, `wan` или `lte_br1`), а не только захардкоженные `ppp0/ppp1/eth4`.
+- История графика скорости хранится на роутере, а не только в памяти браузера: фоновый `traffic-sampler.sh` (запускается init-скриптом `S99hrenvpn-xray` и поддерживается cron-строкой `S99hrenvpn-xray start`) каждые 2 секунды снимает счётчики активного источника и пишет точки в кольцевой буфер `/tmp/hrenvpn-xray/traffic.history` (окно ~3 минуты, в tmpfs — без износа флеша). `GET /traffic` возвращает последние точки в поле `history` (`age` в секундах от момента ответа, `rx_bps`, `tx_bps`), поэтому после открытия страницы график сразу заполнен историей за 3 минуты, как в интерфейсе Keenetic. Если сэмплер ещё не запущен или недоступен, панель сама считает скорость по запросам страницы и дописывает точки в тот же буфер.
 - Запросы панели к NDMS CLI идут через `hx_ndmc` (`lib.sh`): в окружении lighttpd CGI унаследованный Entware `LD_LIBRARY_PATH` ломает системный `/bin/ndmc` (`initialization failure`), поэтому переменная очищается в подоболочке. С версии `1.0.4` это возвращает графику источник `Xray / Proxy0` вместо отката на `Uplink / eth3`.
 - Фоновые задачи запускаются из cron:
   - `ip-sync.sh` — сверка закреплённого IPv4 активного сервера с текущей DNS A-записью (каждые 2 минуты);
@@ -78,7 +79,7 @@
   - `sub-refresh.sh` — автообновление подписок по расписанию (проверка каждую минуту, фактическое обновление — когда наступил срок или запрошен запуск);
   - `keendns-sync.sh` — автоисправление KeenDNS-прокси: если опубликованный сервис (`ip http proxy`) указывает upstream на loopback (`127.0.0.1:<порт панели>`), он переписывается на `HX_LISTEN_IP:<порт панели>` и конфигурация сохраняется (иначе KeenDNS отдаёт `502 Bad Gateway`);
   - `proxy0-setup.sh` — автосоздание/настройка нативного подключения `Proxy0` (`Xray`, SOCKS5 `127.0.0.1:1182`, при первичном создании приоритет ниже провайдера; ручной приоритет сохраняется, включая Xray как основное подключение), установка недостающего NDMS-компонента `proxy` (одна перезагрузка), статические bypass-маршруты для KeenDNS/NDNS и WireGuard endpoints через WAN, исключения WireGuard-подсетей из XKeen (`ip_exclude.lst`), создание служебной политики `XKeen` для ограничения Redirect только connmark-политикой, привязка outbounds Xray к WAN и восстановление IPv4-слоя `Proxy0` после сбоя (см. раздел «Нативное подключение Proxy0 (Xray)»);
-  - `S99hrenvpn-xray start` — автозапуск панели: если lighttpd панели остановлен или упал, cron поднимает его в течение минуты; при работающей панели команда ничего не меняет (с версии `1.4.12`);
+  - `S99hrenvpn-xray start` — автозапуск панели и фонового сэмплера графика: если lighttpd панели или `traffic-sampler.sh` остановлены/упали, cron поднимает их в течение минуты; при работающей панели команда ничего не меняет (с версии `1.4.12`);
   - `update.sh auto` — автообновление панели (cron каждые 10 минут; проверяет срок по `.app_update.interval`, сверяет `VERSION` с GitHub и при наличии новой версии устанавливает её).
 - Ручное и автоматическое обновление подписок используют общий lock `/tmp/hrenvpn-xray/sub-refresh.lock`; при занятом lock ручной API возвращает `409 Conflict`.
 - Самообновление использует отдельный lock `/tmp/hrenvpn-xray/app-update.lock` (устаревает через 900 секунд); ручной `update/run` и `update/check` при занятом lock возвращают `409 Conflict`.
@@ -162,7 +163,7 @@ wget -4 -qO- https://raw.githubusercontent.com/Crasheer/HRENAVIGATOR/main/instal
 - если в `03_inbounds.json` нет локального SOCKS `127.0.0.1:1182`, добавляет его для watchdog (с бэкапом `backups/03_inbounds.pre-health-socks.json`, проверкой `xray run -test` и перезапуском XKeen; существующий inbound не трогается);
 - устанавливает `08_hx_metrics.json` (Xray StatsService на `127.0.0.1:10086`) для точного графика скорости туннеля, с проверкой конфигурации и перезапуском XKeen при изменении;
 - сохраняет версию Xray в `/opt/etc/hrenvpn-xray/xray-version`: на Xray `26.12.22+` график использует метрики Xray, на более старых ядрах — живые счётчики WAN-интерфейса;
-- запускает `/opt/etc/init.d/S99hrenvpn-xray`: панель и cron-демон `crond` (если cron ещё не запущен; init-скрипт панели также поднимает `crond` при загрузке роутера — иначе `watchdog`, `auto-select` и `proxy0-setup` не работают);
+- запускает `/opt/etc/init.d/S99hrenvpn-xray`: панель, фоновый сэмплер графика `traffic-sampler.sh` (история скорости за 3 минуты) и cron-демон `crond` (если cron ещё не запущен; init-скрипт панели также поднимает `crond` при загрузке роутера — иначе `watchdog`, `auto-select` и `proxy0-setup` не работают);
 - проверяет, что установленный `curl` запускается; при рассинхроне версий `curl`/`libcurl` (ошибка `curl_multi_get_offt`) или отсутствии `libnghttp2` устанавливает `libnghttp2` и обновляет `libcurl`/`libnghttp2` через `opkg`;
 - запускает `keendns-sync.sh` и `proxy0-setup.sh`: `keendns-sync.sh` исправляет KeenDNS upstream на LAN-адрес панели, `proxy0-setup.sh` создаёт/настраивает нативное подключение `Proxy0` (если в прошивке нет компонента NDMS `proxy`, он ставится один раз с перезагрузкой роутера; после перезагрузки cron завершает настройку);
 - добавляет в crontab `root` (без дублирования и без удаления других задач) строки для `ip-sync.sh`, `auto-select.sh`, `watchdog.sh`, `sub-refresh.sh`, `keendns-sync.sh`, `proxy0-setup.sh`, `update.sh auto`, а также идемпотентный запуск `/opt/etc/init.d/S99hrenvpn-xray start` каждую минуту (автозапуск панели после остановки или сбоя lighttpd);
@@ -365,7 +366,7 @@ system configuration save
 | POST | `login` | Вход: `{"login":"...","password":"..."}` → cookie `hx_session` |
 | POST | `logout` | Выход |
 | GET | `status` | Статус Xray/XKeen, версия панели, активный сервер, система, uplink (`uplink_iface`) и список интерфейсов роутера (`uplink_interfaces`: `name`, `ndms`, `description`, `type`, `state`, `ipv4`, `defaultgw`) |
-| GET | `traffic` | Счётчики и скорость активного соединения |
+| GET | `traffic` | Счётчики и скорость активного соединения, а также история за 3 минуты (`history`: `age` в секундах, `rx_bps`, `tx_bps`) |
 | GET | `update` | Статус самообновления панели: версии, `available`, настройки, ход выполнения |
 | POST | `update/check` | Проверить обновления на GitHub (`{}`); при занятом lock — `409` |
 | POST | `update/run` | Запустить установку обновления в фоне (`{}`); при занятом lock — `409` |
@@ -414,6 +415,7 @@ curl -sS -b /tmp/hx-cookies.txt "http://<LAN_IP>:8095/cgi-bin/api.sh/status"
 | `/opt/etc/hrenvpn-xray/update-xray.sh` | Фоновый worker обновления Xray core (проверка, загрузка, проверка конфигурации, откат) |
 | `/opt/etc/hrenvpn-xray/backups/xray-*` | Резервные копии бинарника и `04_outbounds.json` перед обновлением Xray (на Giga при нехватке места — в `/tmp/hrenvpn-xray/backups/`) |
 | `/opt/etc/hrenvpn-xray/proxy0-setup.sh` | Автосоздание/настройка подключения `Proxy0` (Xray), служебной политики `XKeen`, bypass-маршрутов и привязки outbounds к WAN |
+| `/opt/etc/hrenvpn-xray/traffic-sampler.sh` | Фоновый сэмплер скорости для графика (опрос счётчиков каждые 2 секунды) |
 | `/opt/etc/hrenvpn-xray/proxy0.uplink` | Сохранённый WAN-uplink для `Proxy0`: `<NDMS-интерфейс> <netdev>` (`600`) |
 | `/opt/etc/hrenvpn-xray/proxy0.ready` | Маркер успешной первичной настройки `Proxy0` (`600`) |
 | `/opt/etc/hrenvpn-xray/keendns-sync.sh` | Автоисправление KeenDNS upstream на LAN-адрес панели |
@@ -421,7 +423,9 @@ curl -sS -b /tmp/hx-cookies.txt "http://<LAN_IP>:8095/cgi-bin/api.sh/status"
 | `/opt/var/log/hrenvpn-xray/panel.log` | Журнал действий и фоновых задач |
 | `/opt/var/log/hrenvpn-xray/lighttpd-error.log` | Ошибки lighttpd |
 | `/opt/var/log/xray/error.log` | Лог Xray |
-| `/tmp/hrenvpn-xray/` | Сессии, блокировки, временные файлы |
+| `/tmp/hrenvpn-xray/traffic.history` | Кольцевой буфер графика скорости: `<uptime> <rx_bps> <tx_bps>` за последние ~3 минуты (tmpfs) |
+| `/tmp/hrenvpn-xray/traffic.sample` | Последние снятые счётчики активного источника для расчёта скорости |
+| `/tmp/hrenvpn-xray/` | Сессии, блокировки, временные файлы, история графика |
 
 **Не коммитьте** `state.json`, `router_hwid`, `backups/`, `*.token`, `*.key`, логи и файлы с реальными ссылками подписок. Они уже перечислены в `.gitignore`.
 
@@ -496,6 +500,12 @@ ndmc -c "show interface Proxy0"
 ndmc -c "show interface Proxy0 stat"
 cat /opt/etc/hrenvpn-xray/proxy0.uplink 2>/dev/null
 
+# История графика скорости (фоновый сэмплер и кольцевой буфер)
+/opt/etc/init.d/S99hrenvpn-xray status
+cat /tmp/hrenvpn-xray/traffic-sampler.pid 2>/dev/null
+tail -n 5 /tmp/hrenvpn-xray/traffic.history 2>/dev/null
+curl -sS -b /tmp/hx-cookies.txt "http://<LAN_IP>:8095/cgi-bin/api.sh/traffic" | jq '{source, rx_bps, tx_bps, n:(.history|length), last:(.history[-1] // null)}'
+
 # Интерфейсы роутера для селектора uplink (netdev и NDMS-подписи)
 ls /sys/class/net
 ip -o -4 addr show
@@ -526,6 +536,7 @@ crontab -l 2>/dev/null || cat /opt/var/spool/cron/crontabs/root
 - **`failed to build outbound handler for protocol vless` / `settings.vnext has been removed`** — установлена панель старше `1.0.9` с Xray-core 26.12.22. Обновите панель до `1.0.9` или новее: VLESS outbound’ы переведены на плоский формат `settings.address` / `settings.port` / `settings.id` (актуально для `mipsel`, включая Keenetic Giga, и для `aarch64`).
 - **`xkeen: not found` или отсутствует `/opt/etc/init.d/S99xkeen`** — установщик XKeen мог не скачать/распаковать архив. Скачайте `xkeen.tar` вручную в `/tmp`, распакуйте в `/opt/sbin` (`tar -xvf /tmp/xkeen.tar -C /opt/sbin --overwrite`) и запустите `/opt/sbin/xkeen -i`. В современных версиях XKeen init-скрипт называется `/opt/etc/init.d/S24xray`, а не `S99xkeen` — панель с версии `1.0.6` поддерживает оба.
 - **Автообновление панели не запускается** — проверьте строку `update.sh auto` в crontab, `enabled` в `.app_update` и записи `app-update` в `panel.log`.
+- **График начинается с момента открытия страницы / пустая история за 3 минуты** — не запущен фоновый сэмплер `traffic-sampler.sh`. Проверьте `/opt/etc/init.d/S99hrenvpn-xray status` (должно быть `traffic sampler is running`), наличие `/tmp/hrenvpn-xray/traffic.history` и `traffic-sampler.pid`; перезапустите `S99hrenvpn-xray start` или обновите панель до `1.4.14+`. Пока сэмплер не работает, панель считает скорость по запросам открытой страницы и дописывает точки в тот же буфер — история появится после первого открытия графика. После перезагрузки роутера `/tmp` очищается, поэтому первые ~3 минуты история заполняется заново.
 - **График показывает `WAN / eth3` или `WAN / ppp0` вместо `Xray / туннель`** — это штатный fallback: либо Xray core старее `26.12.22` (его счётчик downlink не обновляется во время соединения), либо не установлен `08_hx_metrics.json`, либо порт `10086` занят. На Xray `26.12.22+` проверьте `curl -s http://127.0.0.1:10086/debug/vars` и `/opt/etc/hrenvpn-xray/xray-version`; при необходимости переустановите панель (`install.sh`). На старых ядрах Xray график по WAN-счётчикам показывает реальную скорость, но включает и прямой/UDP-трафик роутера.
 - **График показывает `Xray / Proxy0` и нулевую скорость** — установлена версия старше `1.2.0`; обновите панель до `1.3.0`.
 - **`unsupported interface type: "Proxy"` при создании `Proxy0`** — в прошивке не установлен NDMS-компонент `proxy`. Просто запустите `/opt/etc/hrenvpn-xray/proxy0-setup.sh` (он поставит компонент через локальный RCI, сохранит конфигурацию и перезагрузит роутер) и после загрузки дайте cron завершить настройку `Proxy0`. Вручную: `components install proxy` в CLI и `POST /rci/components/commit` через локальный RCI; `ndmc -c "components commit"` на NDMS 5.2 может отмениться при закрытии сессии.
@@ -572,6 +583,7 @@ HRENAVIGATOR/
         ├── update-xray.sh
         ├── keendns-sync.sh
         ├── proxy0-setup.sh
+        ├── traffic-sampler.sh
         ├── xray-metrics.json
         ├── ndm_auth.php
         ├── vless_parse.awk

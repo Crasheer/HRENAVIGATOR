@@ -2265,6 +2265,11 @@ hx_tail_log() { # $1 file $2 lines
 # ---------------------------------------------------------------- traffic (online speed)
 
 HX_TRAFFIC_SAMPLE="$HX_RUN/traffic.sample"
+HX_TRAFFIC_HISTORY="$HX_RUN/traffic.history"
+HX_TRAFFIC_WINDOW_S=185
+HX_TRAFFIC_KEEP_S=190
+HX_TRAFFIC_HISTORY_MAX=110
+HX_TRAFFIC_FRESH_S=6
 HX_METRICS_URL="http://127.0.0.1:10086/debug/vars"
 
 hx_xray_version_num() { # cached numeric Xray version (e.g. 26.12.22) or returns 1
@@ -2375,32 +2380,22 @@ hx_traffic_read() { # echoes "source iface rx tx rxspeed txspeed label" or retur
     return 1
 }
 
-hx_traffic_json() { # online counters + rates (bytes/s), cached between calls
-    _unix=$(now_ts)
-    _mono=$(awk '{ print $1 }' /proc/uptime 2>/dev/null)
-    _running=0
-    hx_xray_running && _running=1
-    _sample=$(hx_traffic_read) || {
-        jq -cn --argjson run "$_running" --argjson ts "$_unix" \
-            '{ok:true, available:false, error:"Нет доступа к счётчикам интерфейса", xray_running:$run, ts:$ts}'
-        return 0
-    }
-    set -- $_sample
-    _src=$1; _iface=$2; _rx=$3; _tx=$4; _rs=$5; _ts=$6
-    shift 6
-    _label="$*"
-
-    _pts=0; _psrc=""; _pif=""; _prx=0; _ptx=0
+# Convert the last stored counters sample into smoothed rates (bytes/s).
+# $1=mono $2=source $3=iface $4=rx $5=tx $6=rxspeed $7=txspeed
+# echoes "rx_bps tx_bps dt"
+hx_traffic_rates() {
+    _tr_mono=$1; _tr_src=$2; _tr_if=$3; _tr_rx=$4; _tr_tx=$5; _tr_rs=$6; _tr_ts=$7
+    _tr_pts=0; _tr_psrc=""; _tr_pif=""; _tr_prx=0; _tr_ptx=0
     if [ -f "$HX_TRAFFIC_SAMPLE" ]; then
-        read -r _pts _psrc _pif _prx _ptx < "$HX_TRAFFIC_SAMPLE" 2>/dev/null || {
-            _pts=0; _psrc=""; _pif=""; _prx=0; _ptx=0
+        read -r _tr_pts _tr_psrc _tr_pif _tr_prx _tr_ptx < "$HX_TRAFFIC_SAMPLE" 2>/dev/null || {
+            _tr_pts=0; _tr_psrc=""; _tr_pif=""; _tr_prx=0; _tr_ptx=0
         }
     fi
-    case "$_pts" in ''|*[!0-9.]*) _pts=0 ;; esac
-    case "$_prx" in ''|*[!0-9]*) _prx=0 ;; esac
-    case "$_ptx" in ''|*[!0-9]*) _ptx=0 ;; esac
-    if [ "$_psrc" = "$_src" ] && [ "$_pif" = "$_iface" ]; then
-        _calc=$(awk -v t="$_mono" -v pt="$_pts" -v rx="$_rx" -v prx="$_prx" -v tx="$_tx" -v ptx="$_ptx" 'BEGIN {
+    case "$_tr_pts" in ''|*[!0-9.]*) _tr_pts=0 ;; esac
+    case "$_tr_prx" in ''|*[!0-9]*) _tr_prx=0 ;; esac
+    case "$_tr_ptx" in ''|*[!0-9]*) _tr_ptx=0 ;; esac
+    if [ "$_tr_psrc" = "$_tr_src" ] && [ "$_tr_pif" = "$_tr_if" ]; then
+        _tr_calc=$(awk -v t="$_tr_mono" -v pt="$_tr_pts" -v rx="$_tr_rx" -v prx="$_tr_prx" -v tx="$_tr_tx" -v ptx="$_tr_ptx" 'BEGIN {
             dt = t - pt
             if (dt < 0.05) dt = 0
             rxb = 0; txb = 0
@@ -2411,31 +2406,136 @@ hx_traffic_json() { # online counters + rates (bytes/s), cached between calls
             printf "%.0f %.0f %.3f", rxb, txb, dt
         }')
     else
-        _calc="0 0 0.000"
+        _tr_calc="0 0 0.000"
     fi
-    set -- $_calc
-    _rxb=$1; _txb=$2; _dt=$3
-
-    case "$_rs" in ''|*[!0-9]*) _rs="" ;; esac
-    case "$_ts" in ''|*[!0-9]*) _ts="" ;; esac
-    if [ "$_src" = "proxy0" ] && [ -n "$_rs" ] && [ -n "$_ts" ]; then
+    set -- $_tr_calc
+    _tr_rxb=$1; _tr_txb=$2; _tr_dt=$3
+    case "$_tr_rs" in ''|*[!0-9]*) _tr_rs="" ;; esac
+    case "$_tr_ts" in ''|*[!0-9]*) _tr_ts="" ;; esac
+    if [ "$_tr_src" = "proxy0" ] && [ -n "$_tr_rs" ] && [ -n "$_tr_ts" ]; then
         # Use NDMS native smoothed speed only when it reports non-zero values;
         # otherwise keep the counter delta computed above.
-        if [ "$_rs" != "0" ] || [ "$_ts" != "0" ]; then
-            set -- $(awk -v r="$_rs" -v t="$_ts" 'BEGIN { printf "%.0f %.0f", r / 8, t / 8 }')
-            _rxb=$1; _txb=$2
+        if [ "$_tr_rs" != "0" ] || [ "$_tr_ts" != "0" ]; then
+            set -- $(awk -v r="$_tr_rs" -v t="$_tr_ts" 'BEGIN { printf "%.0f %.0f", r / 8, t / 8 }')
+            _tr_rxb=$1; _tr_txb=$2
         fi
     fi
+    printf '%s %s %s' "$_tr_rxb" "$_tr_txb" "$_tr_dt"
+}
 
-    umask 077
-    printf '%s %s %s %s %s\n' "$_mono" "$_src" "$_iface" "$_rx" "$_tx" > "$HX_TRAFFIC_SAMPLE.$$" 2>/dev/null \
-        && mv "$HX_TRAFFIC_SAMPLE.$$" "$HX_TRAFFIC_SAMPLE" 2>/dev/null
+hx_traffic_sample_save() { # $1=mono $2=source $3=iface $4=rx $5=tx
+    ( umask 077
+      printf '%s %s %s %s %s\n' "$1" "$2" "$3" "$4" "$5" > "$HX_TRAFFIC_SAMPLE.$$" 2>/dev/null \
+          && mv -f "$HX_TRAFFIC_SAMPLE.$$" "$HX_TRAFFIC_SAMPLE" 2>/dev/null
+    ) || true
+}
+
+hx_traffic_history_append() { # $1=mono $2=rx_bps $3=tx_bps
+    _hh_f="$HX_TRAFFIC_HISTORY"
+    mkdir -p "$HX_RUN" 2>/dev/null
+    ( umask 077; printf '%s %s %s\n' "$1" "$2" "$3" >> "$_hh_f" ) 2>/dev/null || return 0
+    _hh_n=$(wc -l < "$_hh_f" 2>/dev/null | tr -d ' ')
+    case "$_hh_n" in ''|*[!0-9]*) _hh_n=0 ;; esac
+    if [ "$_hh_n" -gt "$HX_TRAFFIC_HISTORY_MAX" ]; then
+        awk -v now="$1" -v keep="$HX_TRAFFIC_KEEP_S" '
+            NF >= 3 && ($1 + 0) >= now - keep { lines[++n] = $0 }
+            END {
+                start = n - 104
+                if (start < 1) start = 1
+                for (i = start; i <= n; i++) print lines[i]
+            }
+        ' "$_hh_f" > "$_hh_f.$$" 2>/dev/null \
+            && mv -f "$_hh_f.$$" "$_hh_f" 2>/dev/null
+        rm -f "$_hh_f.$$" 2>/dev/null || true
+    fi
+    return 0
+}
+
+hx_traffic_history_json() { # $1=mono_now -> JSON array oldest..newest: {age,rx_bps,tx_bps}
+    [ -r "$HX_TRAFFIC_HISTORY" ] || { printf '[]'; return 0; }
+    jq -c -R -n --argjson now "$1" --argjson win "$HX_TRAFFIC_WINDOW_S" '
+        [inputs | split(" ") | select(length >= 3) |
+         ((.[0] | tonumber?) // null) as $m |
+         ((.[1] | tonumber?) // null) as $r |
+         ((.[2] | tonumber?) // null) as $x |
+         select($m != null and $r != null and $x != null) |
+         {age: ((($now - $m) * 100 | round) / 100), rx_bps: $r, tx_bps: $x} |
+         select(.age >= 0 and .age <= $win)]
+    ' "$HX_TRAFFIC_HISTORY" 2>/dev/null || printf '[]'
+}
+
+hx_traffic_sampler_tick() { # one background sample: counters sample + history point
+    _st_mono=$(awk '{ print $1 }' /proc/uptime 2>/dev/null)
+    case "$_st_mono" in ''|*[!0-9.]*) return 1 ;; esac
+    _st_read=$(hx_traffic_read 2>/dev/null) || return 1
+    set -- $_st_read
+    _st_src=$1; _st_if=$2; _st_rx=$3; _st_tx=$4; _st_rs=$5; _st_ts=$6
+    case "$_st_rx" in ''|*[!0-9]*) return 1 ;; esac
+    case "$_st_tx" in ''|*[!0-9]*) return 1 ;; esac
+    _st_rates=$(hx_traffic_rates "$_st_mono" "$_st_src" "$_st_if" "$_st_rx" "$_st_tx" "$_st_rs" "$_st_ts")
+    set -- $_st_rates
+    _st_rxb=$1; _st_txb=$2
+    case "$_st_rxb" in ''|*[!0-9]*) _st_rxb=0 ;; esac
+    case "$_st_txb" in ''|*[!0-9]*) _st_txb=0 ;; esac
+    hx_traffic_sample_save "$_st_mono" "$_st_src" "$_st_if" "$_st_rx" "$_st_tx"
+    hx_traffic_history_append "$_st_mono" "$_st_rxb" "$_st_txb"
+    return 0
+}
+
+hx_traffic_json() { # online counters, rates (bytes/s) and 3-minute history
+    _unix=$(now_ts)
+    _mono=$(awk '{ print $1 }' /proc/uptime 2>/dev/null)
+    _running=0
+    hx_xray_running && _running=1
+    _sample=$(hx_traffic_read 2>/dev/null) || {
+        _hist=$(hx_traffic_history_json "$_mono")
+        case "$_hist" in \[*\]) ;; *) _hist='[]' ;; esac
+        jq -cn --argjson run "$_running" --argjson ts "$_unix" --argjson hist "$_hist" \
+            '{ok:true, available:false, error:"Нет доступа к счётчикам интерфейса", xray_running:$run, ts:$ts, history:$hist}'
+        return 0
+    }
+    set -- $_sample
+    _src=$1; _iface=$2; _rx=$3; _tx=$4; _rs=$5; _ts=$6
+    shift 6
+    _label="$*"
+
+    # The background sampler (traffic-sampler.sh) owns the counters sample and
+    # keeps history fresh. Reuse its latest rate when it is fresh so page polls
+    # do not shorten the sampling interval; otherwise compute on demand and
+    # append the point so the graph keeps moving even without the sampler.
+    _fresh=0; _rxb=0; _txb=0; _dt=0
+    if [ -r "$HX_TRAFFIC_HISTORY" ]; then
+        set -- $(tail -n 1 "$HX_TRAFFIC_HISTORY" 2>/dev/null)
+        if [ "$#" -ge 3 ]; then
+            _lm=$1; _lrx=$2; _ltx=$3
+            case "$_lm" in ''|*[!0-9.]*) _lm="" ;; esac
+            case "$_lrx" in ''|*[!0-9]*) _lrx="" ;; esac
+            case "$_ltx" in ''|*[!0-9]*) _ltx="" ;; esac
+            if [ -n "$_lm" ] && [ -n "$_lrx" ] && [ -n "$_ltx" ]; then
+                _lage=$(awk -v now="$_mono" -v m="$_lm" 'BEGIN { printf "%.3f", now - m }')
+                if awk -v a="$_lage" -v lim="$HX_TRAFFIC_FRESH_S" 'BEGIN { exit !(a >= 0 && a <= lim) }'; then
+                    _rxb=$_lrx; _txb=$_ltx; _dt=$_lage; _fresh=1
+                fi
+            fi
+        fi
+    fi
+    if [ "$_fresh" != "1" ]; then
+        set -- $(hx_traffic_rates "$_mono" "$_src" "$_iface" "$_rx" "$_tx" "$_rs" "$_ts")
+        _rxb=$1; _txb=$2; _dt=$3
+        hx_traffic_sample_save "$_mono" "$_src" "$_iface" "$_rx" "$_tx"
+        hx_traffic_history_append "$_mono" "$_rxb" "$_txb"
+    fi
+    case "$_rxb" in ''|*[!0-9]*) _rxb=0 ;; esac
+    case "$_txb" in ''|*[!0-9]*) _txb=0 ;; esac
+    case "$_dt" in ''|*[!0-9.]*) _dt=0 ;; esac
+    _hist=$(hx_traffic_history_json "$_mono")
+    case "$_hist" in \[*\]) ;; *) _hist='[]' ;; esac
 
     jq -cn --arg src "$_src" --arg iface "$_iface" --arg label "$_label" \
         --argjson rx "$_rx" --argjson tx "$_tx" \
         --argjson rxb "$_rxb" --argjson txb "$_txb" --argjson dt "$_dt" \
-        --argjson ts "$_unix" --argjson run "$_running" \
+        --argjson ts "$_unix" --argjson run "$_running" --argjson hist "$_hist" \
         '{ok:true, available:true, source:$src, iface:$iface, label:$label,
           rx_bytes:$rx, tx_bytes:$tx, rx_bps:$rxb, tx_bps:$txb,
-          interval_s:$dt, ts:$ts, xray_running:$run}'
+          interval_s:$dt, ts:$ts, xray_running:$run, history:$hist}'
 }
