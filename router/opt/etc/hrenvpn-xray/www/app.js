@@ -276,6 +276,83 @@
     }
   }
 
+  function uplinkOptionLabel(it) {
+    if (!it) return '';
+    var name = String(it.name || '');
+    var ndms = String(it.ndms || '');
+    var desc = String(it.description || '').replace(/\s+/g, ' ').trim();
+    var parts = [];
+    if (desc && desc.toLowerCase() !== ndms.toLowerCase() && desc !== name) parts.push(desc);
+    if (ndms && ndms !== name) parts.push(ndms);
+    var label = parts.length ? (parts.join(' · ') + ' (' + name + ')') : name;
+    var extra = [];
+    if (it.defaultgw) extra.push('по умолчанию');
+    if (it.ipv4) extra.push(String(it.ipv4));
+    if (it.state && it.state !== 'up') extra.push('не активен');
+    if (extra.length) label += ' — ' + extra.join(', ');
+    return label;
+  }
+
+  function renderUplinkSelect(d) {
+    var us = $('uplinkSelect');
+    if (!us) return;
+    var current = String((d && d.uplink_iface) || '');
+    var raw = (d && Object.prototype.toString.call(d.uplink_interfaces) === '[object Array]') ? d.uplink_interfaces : [];
+    var list = [];
+    var byName = {};
+    for (var i = 0; i < raw.length; i++) {
+      var it = raw[i] || {};
+      var nm = String(it.name || '');
+      if (!nm || /[^A-Za-z0-9._-]/.test(nm) || byName[nm]) continue;
+      byName[nm] = it;
+      list.push(it);
+    }
+    var dirty = us.getAttribute('data-dirty') === '1';
+    var desired = dirty ? us.value : current;
+    if (!desired) desired = '';
+    var sig = current + '\n' + list.map(function (it) {
+      return String(it.name || '') + '\t' + uplinkOptionLabel(it);
+    }).join('\n');
+    if (us.getAttribute('data-sig') !== sig) {
+      while (us.firstChild) us.removeChild(us.firstChild);
+      var auto = document.createElement('option');
+      auto.value = '';
+      auto.textContent = 'Авто (маршрут по умолчанию)';
+      us.appendChild(auto);
+      for (var j = 0; j < list.length; j++) {
+        var opt = document.createElement('option');
+        opt.value = String(list[j].name);
+        opt.textContent = uplinkOptionLabel(list[j]);
+        us.appendChild(opt);
+      }
+      if (desired && !byName[desired]) {
+        var fb = document.createElement('option');
+        fb.value = desired;
+        fb.textContent = desired + ' (нет в списке интерфейсов роутера)';
+        us.appendChild(fb);
+      }
+      us.setAttribute('data-sig', sig);
+    }
+    us.value = desired;
+    var uh = $('uplinkHint');
+    if (uh) {
+      var hint;
+      if (!current) {
+        hint = 'Текущий uplink: авто (маршрут по умолчанию)';
+      } else if (byName[current]) {
+        hint = 'Текущий uplink: ' + uplinkOptionLabel(byName[current]);
+      } else {
+        hint = 'Текущий uplink: ' + current + ' (интерфейс не найден на роутере)';
+      }
+      hint += ' · интерфейсов на роутере: ' + list.length;
+      if (dirty) {
+        var picked = us.value || '';
+        hint += ' · выбрано: ' + (picked ? (byName[picked] ? uplinkOptionLabel(byName[picked]) : picked) : 'авто') + ' (не сохранено)';
+      }
+      uh.textContent = hint;
+    }
+  }
+
   function renderStatus() {
     var d = S.status;
     if (!d) return;
@@ -322,11 +399,7 @@
 
     $('controlXkeenState').textContent = 'Состояние: ' + (running ? ('Xray запущен' + (d.xray.pid ? ', PID ' + d.xray.pid : '') + (portOk ? ', порт 1181 слушается' : ', порт 1181 закрыт')) : 'Xray остановлен');
 
-    var uplink = (d && d.uplink_iface) || '';
-    var us = $('uplinkSelect');
-    if (us && us.getAttribute('data-dirty') !== '1') us.value = uplink;
-    var uh = $('uplinkHint');
-    if (uh) uh.textContent = 'Текущий uplink: ' + (uplink || 'авто (маршрут по умолчанию)');
+    renderUplinkSelect(d);
 
     var probeBtns = [$('probeActiveBtn'), $('probeActiveBtn2')];
     for (var i = 0; i < probeBtns.length; i++) {
@@ -1576,20 +1649,24 @@
       }
     });
     var us = document.getElementById('uplinkSelect');
-    if (us) us.addEventListener('change', function(){ us.setAttribute('data-dirty','1'); });
+    if (us) us.addEventListener('change', function(){
+      us.setAttribute('data-dirty','1');
+      if (S.status) renderUplinkSelect(S.status);
+    });
 
     var uab = document.getElementById('saveApplyUplinkBtn');
     if (uab) uab.addEventListener('click', async function(){
       var btn = this;
       setBusy(btn, true);
       try {
-        var iface = (document.getElementById('uplinkSelect') && document.getElementById('uplinkSelect').value) || '';
+        var sel = document.getElementById('uplinkSelect');
+        var iface = (sel && sel.value) || '';
         var d = await api('uplink', {method:'POST', body:{iface: iface}});
-        if (document.getElementById('uplinkSelect')) document.getElementById('uplinkSelect').setAttribute('data-dirty','0');
+        if (sel) sel.setAttribute('data-dirty','0');
+        await loadStatus(true);
         var active = (S.status && S.status.active_server && S.status.active_server.id) ? S.status.active_server.id : '';
         if (!active) {
           toast('Uplink сохранён: ' + ((d && d.uplink_iface) || 'авто') + '. Активный сервер не выбран.', 'ok');
-          await loadStatus();
         } else {
           toast('Uplink сохранён, применяю активный сервер...', 'ok');
           await api('apply', {method:'POST', body:{id: active}});

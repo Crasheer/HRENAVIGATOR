@@ -151,6 +151,8 @@ case "$ROUTE" in
         subs=$(jq '[.subscriptions[] | {id,name,count:(.servers|length),last_fetch,last_status,last_error,skipped}]' "$HX_STATE")
         stale=$(hx_active_stale)
         uplink=$(hx_uplink_iface)
+        uplink_ifaces=$(hx_uplink_interfaces_json)
+        case "$uplink_ifaces" in \[*\]) ;; *) uplink_ifaces='[]' ;; esac
         avail=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null); [ -n "$avail" ] || avail=0
         total=$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null); [ -n "$total" ] || total=0
         disk=$(df -Pk /opt 2>/dev/null | awk 'NR==2 {print $4}'); [ -n "$disk" ] || disk=0
@@ -162,10 +164,12 @@ case "$ROUTE" in
             --argjson subs "$subs" --argjson avail "$avail" --argjson total "$total" \
             --argjson disk "$disk" --argjson uptime "$up" --arg load "$load" --argjson now "$(now_ts)" \
             --arg user "$HX_SESSION_USER" --argjson stale "$stale" --arg uplink "$uplink" \
+            --argjson uplink_ifaces "$uplink_ifaces" \
             --arg version "$(hx_app_version)" \
             '{ok:true, version:$version, xray:{running:$running, pid:$pid, port_1181:$port}, active_server:$active, active_sub:$active_sub,
               active_stale:$stale,
               uplink_iface:$uplink,
+              uplink_interfaces:$uplink_ifaces,
               subscriptions:$subs, system:{mem_available_kb:$avail, mem_total_kb:$total, opt_free_kb:$disk, uptime_s:$uptime, load:$load},
               user:$user, now:$now}')"
         exit 0
@@ -388,8 +392,9 @@ case "$ROUTE" in
             ""|auto) iface="" ;;
             *)
                 case "$iface" in
-                    *[!A-Za-z0-9._-]* ) hx_fail "400 Bad Request" "Bad interface name"; exit 0 ;;
+                    lo|*[!A-Za-z0-9._-]* ) hx_fail "400 Bad Request" "Bad interface name"; exit 0 ;;
                 esac
+                [ -d "/sys/class/net/$iface" ] || { hx_fail "400 Bad Request" "Интерфейс не найден на роутере: $iface"; exit 0; }
                 ;;
         esac
         if ! hx_lock; then hx_fail "503 Service Unavailable" "Busy"; exit 0; fi

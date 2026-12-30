@@ -48,7 +48,7 @@
   - фоновая отправка heartbeat в админ-панель (`POST /api/router/heartbeat` при каждом запуске `auto-select.sh`): активный режим, текущий outbound-порт и состояние Xray; админка показывает роутер отдельно от телефонов (синяя мигающая точка и порт); при недоступности панели heartbeat завершается молча и не влияет на работу роутера;
   - график скорости активного соединения: на Xray `26.12.22+` — точные счётчики StatsService по VLESS-outbound’ам активного сервера/Auto (`Xray / туннель`, `/opt/etc/xray/configs/08_hx_metrics.json`); на старых ядрах Xray (например, `26.2.6`) счётчик downlink обновляется только при закрытии соединения, поэтому график автоматически использует живые счётчики WAN-интерфейса (`WAN / <iface>`, например `WAN / ppp0`); в крайнем случае — `Proxy0`;
   - автоматическое создание и настройка `Proxy0` при установке (при первичном создании приоритет ниже провайдера, чтобы провайдер оставался основным по умолчанию); ручной приоритет `Proxy0` из веб-интерфейса Keenetic сохраняется, в том числе если Xray выбран основным подключением; на роутерах, где ещё нет компонента NDMS `proxy`, он ставится один раз с перезагрузкой;
-  - выбор uplink-интерфейса для Xray;
+  - выбор uplink-интерфейса для Xray: список строится динамически из реальных сетевых интерфейсов роутера (`/sys/class/net`, кроме `lo`) с подписями NDMS (описание, тип, IPv4, состояние, маршрут по умолчанию), поэтому на каждом роутере видны свои интерфейсы провайдера (`wan`, `lte_br1`, `ppp0`, `eth*` и т. д.), а не фиксированный набор (с версии `1.4.13`);
   - просмотр логов Xray и панели;
   - статус памяти, диска, uptime, PID Xray, портов.
 - **Безопасность**
@@ -69,6 +69,7 @@
 - VLESS outbound’ы для обычных серверов собираются в плоском формате Xray-core 26.12.22 (`settings.address`, `settings.port`, `settings.id`, `settings.encryption`, `settings.flow`). Старая форма `settings.vnext` в Xray-core 26.12.22 удалена и вызывает ошибку `failed to build outbound handler for protocol vless` — это затрагивает и `mipsel` (Keenetic Giga), и `aarch64`. Начиная с версии `1.0.9` панель использует только новый формат.
 - Тест скорости идёт через туннель выбранного сервера: основной источник — `speed.cloudflare.com`, при ошибке/`429` автоматически используются резервные `httpbin.org` и `speedtest.selectel.ru`. Это защищает ручной тест и автовыбор от лимитов Cloudflare при частых проверках (начиная с версии `1.1.0`).
 - Xray outbounds привязываются к реальному сетевому интерфейсу WAN (`sockopt.interface`). Это не даёт собственному трафику Xray уйти в `Proxy0` и зациклиться, если трафик направлен через `Proxy0` политикой или резервом. `proxy0-setup.sh` синхронизирует `.uplink_iface` в `state.json` и `sockopt.interface` в outbounds с фактическим WAN netdev, даже если старое значение указывает на другой существующий интерфейс (например, `eth4` вместо `eth3`; с версии `1.4.4`). При первичном создании `Proxy0` получает приоритет ниже провайдера; если пользователь вручную меняет приоритет `Proxy0` в Keenetic (например, делает Xray основным), `proxy0-setup.sh` сохраняет выбранный приоритет и не возвращает его в резерв (с версии `1.4.3`).
+- Список uplink-интерфейсов в панели формируется на роутере при каждом `GET /status`: backend перечисляет netdev из `/sys/class/net` (кроме `lo`), берёт IPv4/состояние из системы и сопоставляет их с интерфейсами NDMS из локального RCI (`/rci/show/interface`) по IPv4 и именованию (`WireguardN` → `nwgN`, `UsbLteN`/`UsbQmiN`/`UsbModemN` → `lte_brN`, `PPPoEN` → `pppN`); если RCI недоступен, выводятся хотя бы имена netdev. `POST /uplink` принимает только существующий интерфейс из `/sys/class/net` (не `lo`) либо `""`/`auto`. С версии `1.4.13` в селекторе видны все интерфейсы конкретного роутера (например, `wan` или `lte_br1`), а не только захардкоженные `ppp0/ppp1/eth4`.
 - Запросы панели к NDMS CLI идут через `hx_ndmc` (`lib.sh`): в окружении lighttpd CGI унаследованный Entware `LD_LIBRARY_PATH` ломает системный `/bin/ndmc` (`initialization failure`), поэтому переменная очищается в подоболочке. С версии `1.0.4` это возвращает графику источник `Xray / Proxy0` вместо отката на `Uplink / eth3`.
 - Фоновые задачи запускаются из cron:
   - `ip-sync.sh` — сверка закреплённого IPv4 активного сервера с текущей DNS A-записью (каждые 2 минуты);
@@ -363,7 +364,7 @@ system configuration save
 | GET | `session` | Проверка сессии: `{authed, user}` |
 | POST | `login` | Вход: `{"login":"...","password":"..."}` → cookie `hx_session` |
 | POST | `logout` | Выход |
-| GET | `status` | Статус Xray/XKeen, версия панели, активный сервер, система, uplink |
+| GET | `status` | Статус Xray/XKeen, версия панели, активный сервер, система, uplink (`uplink_iface`) и список интерфейсов роутера (`uplink_interfaces`: `name`, `ndms`, `description`, `type`, `state`, `ipv4`, `defaultgw`) |
 | GET | `traffic` | Счётчики и скорость активного соединения |
 | GET | `update` | Статус самообновления панели: версии, `available`, настройки, ход выполнения |
 | POST | `update/check` | Проверить обновления на GitHub (`{}`); при занятом lock — `409` |
@@ -374,7 +375,7 @@ system configuration save
 | POST | `xray-update/run` | Запустить обновление Xray в фоне (`{}`); при занятом lock — `409` |
 | GET | `servers` | Подписки, серверы, авто-профили, `auto_select`, `sub_auto` |
 | POST | `ping` | TCP-пинг `{}` или `{"id":"..."}` |
-| POST | `uplink` | Выбор uplink-интерфейса: `{"iface":"auto"}` или имя интерфейса |
+| POST | `uplink` | Выбор uplink-интерфейса: `{"iface":"auto"}` (или `""`) либо имя существующего netdev роутера (кроме `lo`); несуществующий интерфейс отклоняется с `400` |
 | POST | `subscriptions/add` | Добавить подписку: `{"name":"...","url":"https://..."}` |
 | POST | `subscriptions/refresh` | Обновить все `{}` или одну `{"id":"..."}` подписку; при занятом lock — `409` |
 | POST | `subscriptions/auto` | Настройки автообновления: `{"enabled":true}`, `{"interval":21600}` |
@@ -495,6 +496,11 @@ ndmc -c "show interface Proxy0"
 ndmc -c "show interface Proxy0 stat"
 cat /opt/etc/hrenvpn-xray/proxy0.uplink 2>/dev/null
 
+# Интерфейсы роутера для селектора uplink (netdev и NDMS-подписи)
+ls /sys/class/net
+ip -o -4 addr show
+curl -s http://localhost:79/rci/show/interface | jq 'keys'
+
 # Логи панели и фоновых задач
 tail -n 100 /opt/var/log/hrenvpn-xray/panel.log
 tail -n 50 /opt/var/log/hrenvpn-xray/lighttpd-error.log
@@ -524,6 +530,7 @@ crontab -l 2>/dev/null || cat /opt/var/spool/cron/crontabs/root
 - **График показывает `Xray / Proxy0` и нулевую скорость** — установлена версия старше `1.2.0`; обновите панель до `1.3.0`.
 - **`unsupported interface type: "Proxy"` при создании `Proxy0`** — в прошивке не установлен NDMS-компонент `proxy`. Просто запустите `/opt/etc/hrenvpn-xray/proxy0-setup.sh` (он поставит компонент через локальный RCI, сохранит конфигурацию и перезагрузит роутер) и после загрузки дайте cron завершить настройку `Proxy0`. Вручную: `components install proxy` в CLI и `POST /rci/components/commit` через локальный RCI; `ndmc -c "components commit"` на NDMS 5.2 может отмениться при закрытии сессии.
 - **ТВ/устройства из LAN перестали открывать локальные сайты или весь трафик идёт через Xray** — проверьте, что в NDMS есть политика с описанием `XKeen` (`ndmc -c "show ip policy"`), а в `nat PREROUTING` правило `-j xkeen` содержит `-m connmark --mark <mark>`; без такой политики XKeen Redirect заворачивает весь LAN TCP. Запустите `/opt/etc/hrenvpn-xray/proxy0-setup.sh` (создаст политику и перезапустит XKeen) или создайте политику вручную и перезапустите XKeen.
+- **В селекторе uplink нет нужного интерфейса или отображается только имя без подписи NDMS** — список строится из `/sys/class/net` (кроме `lo`); проверьте `ls /sys/class/net` и `ip -o -4 addr show`. Подписи NDMS (описание, тип, IPv4) берутся из локального RCI `http://localhost:79/rci/show/interface`; если RCI временно недоступен, выводятся имена netdev, а выбрать интерфейс всё равно можно. С версии `1.4.13` список не захардкожен (`ppp0/ppp1/eth4`), поэтому на роутере Комарова виден `wan`, на Udmurt — `lte_br1`.
 - **Xray работает, но активное соединение не отвечает и все серверы не проходят тест** — проверьте, что `sockopt.interface` в `/opt/etc/xray/configs/04_outbounds.json` и `.uplink_iface` в `state.json` совпадают с реальным WAN netdev из `/opt/etc/hrenvpn-xray/proxy0.uplink` (например, `GigabitEthernet1 eth3`, а не `eth4`). В версиях до `1.4.4` скрипт мог оставить устаревший, но существующий интерфейс; обновите панель до `1.4.4+` и запустите `/opt/etc/hrenvpn-xray/proxy0-setup.sh` — он исправит state/outbounds и перезапустит XKeen.
 - **После включения `Proxy0` пропал KeenDNS / управляющий WireGuard** — проверьте, что добавлены bypass-маршруты через WAN для NDNS cloud peers и endpoints `Wireguard*` (`ndmc -c "show running-config" | grep -E '^ip route|endpoint'`), а outbounds Xray привязаны к существующему WAN netdev (`sockopt.interface`). Если пропал доступ именно по IP WireGuard-интерфейса (например, `11.8.1.7`), проверьте `/opt/etc/xkeen/ip_exclude.lst`: публичный адрес туннеля и его подсеть должны быть в списке исключений XKeen; `proxy0-setup.sh` добавляет их сам и перезапускает XKeen.
 - **Xray (`Proxy0`) не становится основным или сам переключается в резерв** — в версиях до `1.4.3` `proxy0-setup.sh` принудительно возвращал `Proxy0` приоритет ниже провайдера. Обновите панель до `1.4.3+` и выберите Xray основным в веб-интерфейсе Keenetic («Приоритеты подключений»); скрипт сохраняет любой существующий приоритет `Proxy0` и сам назначает приоритет ниже провайдера только при первичном создании. Если нужно вернуть провайдера основным, понизьте приоритет `Proxy0` там же или в CLI (`interface Proxy0 ip global <меньше приоритета провайдера>`) и выполните `system configuration save`.

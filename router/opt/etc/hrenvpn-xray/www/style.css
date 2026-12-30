@@ -130,7 +130,7 @@ code {
 .form-error { color: var(--danger); font-size: 13px; margin: 8px 0 4px; }
 .form-info { color: var(--lime-soft); font-size: 13px; margin: 8px 0 4px; }
 .form-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.uplink-select { max-width: 320px; }
+.uplink-select { max-width: 420px; }
 .form-grid { display: grid; grid-template-columns: 1fr 1.7fr; gap: 14px; }
 .form-grid .field { margin-bottom: 0; }
 .form-card form > .form-row { margin-top: 14px; }

@@ -7,17 +7,176 @@
 hx_uplink_iface() { # echoes configured uplink netdev (validated) or empty
     _if=$(jq -r '.uplink_iface // ""' "$HX_STATE" 2>/dev/null)
     case "$_if" in
-        ''|*[!A-Za-z0-9._-]*) _if="" ;;
+        ''|lo|*[!A-Za-z0-9._-]*) _if="" ;;
         *) [ -d "/sys/class/net/$_if" ] || _if="" ;;
     esac
     if [ -z "$_if" ] && [ -r "$HX_DIR/proxy0.uplink" ]; then
         read -r _u1 _u2 _urest < "$HX_DIR/proxy0.uplink" 2>/dev/null || true
         case "${_u2:-}" in
-            ''|*[!A-Za-z0-9._-]*) ;;
+            ''|lo|*[!A-Za-z0-9._-]*) ;;
             *) [ -d "/sys/class/net/$_u2" ] && _if="$_u2" ;;
         esac
     fi
     printf '%s' "$_if"
+}
+
+# Real router interfaces for the uplink selector: all /sys/class/net entries
+# except loopback, enriched with NDMS metadata from the local RCI (description,
+# type, IPv4, state, default gateway) for human-friendly labels. Always returns
+# a JSON array; when RCI is unavailable it falls back to bare netdev names.
+hx_uplink_interfaces_json() {
+    _hu_cur=$(hx_uplink_iface)
+    _hu_nets=""
+    for _hu_p in /sys/class/net/*; do
+        [ -e "$_hu_p" ] || continue
+        _hu_n=${_hu_p##*/}
+        [ "$_hu_n" = "lo" ] && continue
+        case "$_hu_n" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
+        _hu_nets="${_hu_nets}${_hu_nets:+ }$_hu_n"
+    done
+
+    _hu_tsv=""
+    if [ -n "$_hu_nets" ]; then
+        _hu_tsv=$(ip -o -4 addr show 2>/dev/null | awk -v dir="/sys/class/net" -v want="$_hu_nets" '
+            BEGIN {
+                n = split(want, a, " ")
+                for (i = 1; i <= n; i++) { order[i] = a[i]; wanted[a[i]] = 1 }
+            }
+            {
+                dev = $2; sub(/:$/, "", dev)
+                if (!(dev in wanted) || (dev in ipmap)) next
+                for (i = 1; i <= NF; i++) if ($i == "inet") {
+                    ip = $(i + 1); sub(/\/.*/, "", ip); break
+                }
+                if (ip != "") ipmap[dev] = ip
+            }
+            END {
+                for (i = 1; i <= n; i++) {
+                    nm = order[i]
+                    op = ""; f = dir "/" nm "/operstate"
+                    if ((getline op < f) > 0) { } else op = ""
+                    close(f)
+                    car = ""; f = dir "/" nm "/carrier"
+                    if ((getline car < f) > 0) { } else car = ""
+                    close(f)
+                    st = "down"
+                    if (op == "up" || (op == "unknown" && car == "1")) st = "up"
+                    printf "%s\t%s\t%s\n", nm, st, ((nm in ipmap) ? ipmap[nm] : "")
+                }
+            }
+        ')
+    fi
+
+    _hu_defs=$(ip -o route show default 2>/dev/null | awk '{
+        for (i = 1; i <= NF; i++) if ($i == "dev") {
+            d = $(i + 1)
+            if (!(d in seen)) { seen[d] = 1; printf "%s ", d }
+            break
+        }
+    }')
+
+    _hu_rci=$(curl -fsS --connect-timeout 1 --max-time 3 "http://localhost:79/rci/show/interface" 2>/dev/null) || _hu_rci=""
+
+    _hu_filter='
+        (if type == "object" then . else {} end) as $r |
+        ($tsv | split("\n") | map(select(length > 0) | split("\t") | {
+            name: .[0], state: (.[1] // ""), ipv4: (.[2] // "")
+        })) as $nets |
+        ($nets | map(.name)) as $names |
+        ($defdevs | split(" ") | map(select(length > 0))) as $defs |
+
+        def guess_type($id):
+            ($id | sub("[0-9]+$"; "")) as $t |
+            if ($t | length) > 0 then $t else $id end;
+
+        def ndms_match($id; $v; $names; $nets):
+            ($v.address // "") as $addr |
+            ($id | ascii_downcase) as $idl |
+            (
+                (if ($names | index($id)) != null then [{n: $id, why: "id"}] else [] end) +
+                (if (($addr | type) == "string") and ($addr != "") then
+                    [$nets[] | select(.ipv4 == $addr) | {n: .name, why: "ip"}]
+                 else [] end) +
+                (if ($idl | test("^wireguard[0-9]+$")) then
+                    [("nwg" + ($idl | sub("^wireguard"; ""))) | {n: ., why: "pattern"}]
+                 elif ($idl | test("^(usblte|usbqmi|usbmodem)[0-9]+$")) then
+                    [("lte_br" + ($idl | sub("^(usblte|usbqmi|usbmodem)"; ""))) | {n: ., why: "pattern"}]
+                 elif ($idl | test("^pppoe[0-9]+$")) then
+                    [("ppp" + ($idl | sub("^pppoe"; ""))) | {n: ., why: "pattern"}]
+                 else [] end)
+            ) as $raw |
+            [ $raw[] | .n as $n | select(($names | index($n)) != null) |
+              {n: $n, why: .why, score: (
+                  (if (($v.defaultgw // false) == true) then 100 else 0 end) +
+                  (if .why == "ip" then 20 elif .why == "id" then 15 else 10 end) +
+                  (if (($v.state // "") == "up") then 5 else 0 end) +
+                  (if (($v.priority // null) | type) == "number" then 1 else 0 end)
+              )} ] |
+            if length > 0 then max_by(.score) else null end;
+
+        (
+            [
+                $r | to_entries[] |
+                . as $e |
+                (if ($e.value | type) == "object" then $e.value else {} end) as $v |
+                ndms_match($e.key; $v; $names; $nets) as $m |
+                select($m != null) |
+                {
+                    net: $m.n,
+                    score: $m.score,
+                    id: $e.key,
+                    description: (($v.description // "") | tostring),
+                    type: ((($v.type // "") | tostring) as $t |
+                        if $t != "" then $t else guess_type($e.key) end),
+                    ndms_state: (($v.state // "") | tostring),
+                    defaultgw: (($v.defaultgw // false) == true),
+                    ipv4: (($v.address // "") | tostring),
+                    priority_num: (if (($v.priority // null) | type) == "number" then $v.priority else 99999 end)
+                }
+            ] |
+            sort_by([(0 - .score), (if .defaultgw then 0 else 1 end), .priority_num]) |
+            reduce .[] as $x ({}; if has($x.net) then . else .[$x.net] = $x end)
+        ) as $map |
+
+        [
+            $nets[] |
+            . as $n |
+            ($map[$n.name] // null) as $m |
+            {
+                name: $n.name,
+                ndms: (if $m != null then $m.id else "" end),
+                description: (if $m != null then $m.description else "" end),
+                type: (if $m != null then $m.type else "" end),
+                state: (if $n.state != "" then $n.state elif $m != null then $m.ndms_state else "" end),
+                ipv4: (if $n.ipv4 != "" then $n.ipv4 elif $m != null then $m.ipv4 else "" end),
+                defaultgw: ((if $m != null then $m.defaultgw else false end) or (($defs | index($n.name)) != null)),
+                _prov: (if $m == null then 2
+                    elif ((($m.type + " " + $m.id) | ascii_downcase) |
+                        test("pppoe|usblte|usbqmi|usbmodem|wireguard|gigabitethernet|ethernet|proxy|^isp|^wan")) then 0
+                    else 1 end)
+            }
+        ] |
+        sort_by([
+            (if .name == $current then 0 else 1 end),
+            (if .defaultgw then 0 else 1 end),
+            ._prov,
+            (if .state == "up" then 0 else 1 end),
+            .name
+        ]) |
+        map(del(._prov))
+    '
+
+    _hu_json=""
+    if [ -n "$_hu_rci" ]; then
+        _hu_json=$(printf '%s' "$_hu_rci" | jq -c --arg tsv "$_hu_tsv" --arg defdevs "$_hu_defs" --arg current "$_hu_cur" "$_hu_filter" 2>/dev/null) || _hu_json=""
+    fi
+    if [ -z "$_hu_json" ]; then
+        _hu_json=$(printf '{}' | jq -c --arg tsv "$_hu_tsv" --arg defdevs "$_hu_defs" --arg current "$_hu_cur" "$_hu_filter" 2>/dev/null) || _hu_json='[]'
+    fi
+    case "$_hu_json" in
+        \[*\]) printf '%s' "$_hu_json" ;;
+        *) printf '[]' ;;
+    esac
 }
 
 # --- DNS resolution for outbound server addresses ----------------------------

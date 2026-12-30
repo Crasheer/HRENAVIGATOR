@@ -313,13 +313,10 @@
 
       <div class="card">
         <h3 class="card-title">Провайдер для Xray (uplink)</h3>
-        <p class="muted">Интерфейс, через который Xray подключается к VLESS-серверам (в авто-профиле — ко всем его VLESS outbounds). Если оставить «Авто», используется маршрут роутера по умолчанию (сейчас это может быть туннель/WireGuard).</p>
+        <p class="muted">Интерфейс, через который Xray подключается к VLESS-серверам (в авто-профиле — ко всем его VLESS outbounds). Список формируется из реальных сетевых интерфейсов роутера с подписями NDMS. Если оставить «Авто», используется маршрут роутера по умолчанию (сейчас это может быть туннель/WireGuard).</p>
         <div class="form-row">
           <select class="input uplink-select" id="uplinkSelect">
             <option value="">Авто (маршрут по умолчанию)</option>
-            <option value="ppp0">PPPoE0 (ppp0)</option>
-            <option value="ppp1">PPPoE1 (ppp1)</option>
-            <option value="eth4">WAN Ethernet (eth4)</option>
           </select>
           <button class="btn btn-lime" id="saveApplyUplinkBtn" type="button">Сохранить и применить</button>
         </div>
