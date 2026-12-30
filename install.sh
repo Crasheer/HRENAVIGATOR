@@ -494,6 +494,10 @@ add_cron "* * * * *" "/opt/etc/hrenvpn-xray/proxy0-setup.sh"
 add_cron "* * * * *" "/opt/etc/init.d/S99hrenvpn-xray start"
 add_cron "*/10 * * * *" "/opt/etc/hrenvpn-xray/update.sh auto"
 chmod 600 "$CRON_FILE"
+# BusyBox crond rescans its spool directory only when the directory mtime changes.
+# Appending new lines to the existing "root" file does not change it, so nudge
+# crond to pick up new jobs (for example auto-apply.sh) within a minute.
+touch "$CRON_DIR" 2>/dev/null || true
 
 say "-- Syntax checks"
 "$LIGHTTPD" -tt -f "$DEST/lighttpd.conf" >/dev/null 2>&1 || die "lighttpd.conf failed validation"
