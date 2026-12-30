@@ -549,18 +549,25 @@ hx_srv_id() { # $1 descriptor -> stable id by logical server (survives SNI/key r
     printf 's%s' "$(printf '%s' "$key" | sha256sum | cut -c1-12)"
 }
 
+hx_active_fp() { # echoes fingerprint of the active server's current descriptor (empty if missing/invalid)
+    _af_id=$(jq -r '.active_server // ""' "$HX_STATE" 2>/dev/null)
+    [ -n "$_af_id" ] || return 0
+    _af_srv=$(jq -c --arg id "$_af_id" '[.subscriptions[].servers[] | select(.id == $id)][0] // empty' "$HX_STATE" 2>/dev/null)
+    [ -n "$_af_srv" ] || return 0
+    if hx_is_auto "$_af_srv"; then
+        _af_built=$(hx_build_auto_config "$_af_srv" 2>/dev/null) || return 0
+        printf '%s' "$_af_built" | hx_auto_valid || return 0
+    else
+        _af_built=$(hx_build_outbound "$_af_srv" 2>/dev/null) || return 0
+    fi
+    printf '%s' "$_af_built" | sha256sum | cut -d' ' -f1
+}
+
 hx_active_stale() { # echoes true|false: does the active server's current descriptor differ from what was applied?
     a=$(jq -r '.active_server // ""' "$HX_STATE" 2>/dev/null)
     [ -n "$a" ] || { echo false; return 0; }
-    srv=$(jq -c --arg id "$a" '[.subscriptions[].servers[] | select(.id == $id)][0] // empty' "$HX_STATE" 2>/dev/null)
-    [ -n "$srv" ] || { echo true; return 0; }
-    if hx_is_auto "$srv"; then
-        built=$(hx_build_auto_config "$srv" 2>/dev/null) || { echo true; return 0; }
-        printf '%s' "$built" | hx_auto_valid || { echo true; return 0; }
-    else
-        built=$(hx_build_outbound "$srv" 2>/dev/null) || { echo true; return 0; }
-    fi
-    fp=$(printf '%s' "$built" | sha256sum | cut -d' ' -f1)
+    fp=$(hx_active_fp)
+    [ -n "$fp" ] || { echo true; return 0; }
     afp=$(jq -r '.applied.fingerprint // ""' "$HX_STATE" 2>/dev/null)
     aid=$(jq -r '.applied.server_id // ""' "$HX_STATE" 2>/dev/null)
     if [ "$fp" = "$afp" ] && [ "$aid" = "$a" ]; then echo false; else echo true; fi
@@ -792,6 +799,71 @@ hx_sub_auto_json() { # normalized public sub_auto status object for /servers and
                     else 0 end)
         }' "$HX_STATE" 2>/dev/null \
         || printf '%s' '{"enabled":false,"interval":21600,"last_run":0,"last_status":"","last_error":"","last_trigger":"","last_ok":0,"last_fail":0,"last_total":0,"retry_at":0,"run_requested":0,"running":false,"running_kind":"","now":0,"next_run":0}'
+}
+
+# ---------------------------------------------------------------- auto-apply changed active server
+
+HX_AUTO_APPLY_RETRY="${HX_AUTO_APPLY_RETRY:-1800}" # retry interval after a failed automatic apply (same descriptor)
+
+hx_auto_apply_enabled() { # rc 0 when the active server is reapplied after its subscription descriptor changes (default: on)
+    _aae=$(jq -r 'if (.auto_apply | type) == "object" and (.auto_apply | has("enabled")) then ((.auto_apply.enabled == true) | tostring) else "true" end' "$HX_STATE" 2>/dev/null)
+    [ "$_aae" = "true" ]
+}
+
+hx_auto_apply_json() { # normalized public auto_apply status object for /servers and settings API
+    jq -c --argjson now "$(now_ts)" --argjson retry "${HX_AUTO_APPLY_RETRY:-1800}" '
+        (if (.auto_apply | type) == "object" then .auto_apply else {} end) as $a |
+        {
+          enabled: (if ($a | has("enabled")) then ($a.enabled == true) else true end),
+          last_run: ($a.last_run // 0),
+          last_status: ($a.last_status // ""),
+          last_error: ($a.last_error // ""),
+          last_server: ($a.last_server // ""),
+          last_server_name: ($a.last_server_name // ""),
+          last_trigger: ($a.last_trigger // ""),
+          retry_at: (if ($a.last_status // "") == "error" and (($a.fail_ts // 0) > 0)
+                     then (($a.fail_ts // 0) + $retry) else 0 end),
+          now: $now
+        }' "$HX_STATE" 2>/dev/null \
+        || printf '%s' "{\"enabled\":true,\"last_run\":0,\"last_status\":\"\",\"last_error\":\"\",\"last_server\":\"\",\"last_server_name\":\"\",\"last_trigger\":\"\",\"retry_at\":0,\"now\":0}"
+}
+
+hx_auto_apply_tick() { # $1 trigger (refresh|periodic); assumes state lock held. Reapplies active server if its descriptor changed.
+    _aat_trig="${1:-periodic}"
+    hx_auto_apply_enabled || return 0
+    _aat_id=$(jq -r '.active_server // ""' "$HX_STATE" 2>/dev/null)
+    [ -n "$_aat_id" ] || return 0
+    [ "$(hx_active_stale)" = "true" ] || return 0
+    _aat_fp=$(hx_active_fp)
+    _aat_key="$_aat_id:$_aat_fp"
+    _aat_now=$(now_ts)
+    _aat_prev_fp=$(jq -r 'if (.auto_apply | type) == "object" then (.auto_apply.fail_fp // "") else "" end' "$HX_STATE" 2>/dev/null)
+    _aat_prev_ts=$(jq -r 'if (.auto_apply | type) == "object" then (.auto_apply.fail_ts // 0) else 0 end' "$HX_STATE" 2>/dev/null)
+    case "$_aat_prev_ts" in ''|*[!0-9]*) _aat_prev_ts=0 ;; esac
+    # Same still-broken descriptor: wait before retrying so cron does not hammer a bad server.
+    if [ "$_aat_prev_fp" = "$_aat_key" ] && [ "$_aat_prev_ts" -gt 0 ] \
+        && [ $((_aat_now - _aat_prev_ts)) -lt "$HX_AUTO_APPLY_RETRY" ] 2>/dev/null; then
+        return 0
+    fi
+    _aat_name=$(jq -r --arg id "$_aat_id" '[.subscriptions[].servers[] | select(.id == $id)][0].name // ""' "$HX_STATE" 2>/dev/null)
+    hx_log "auto-apply start server=$_aat_id trigger=$_aat_trig"
+    if hx_apply_server "$_aat_id"; then
+        jq --argjson ts "$(now_ts)" --arg trig "$_aat_trig" --arg id "$_aat_id" --arg name "$_aat_name" '
+            .auto_apply = ((if (.auto_apply | type) == "object" then .auto_apply else {} end) + {
+                last_run:$ts, last_status:"ok", last_error:"", last_server:$id,
+                last_server_name:$name, last_trigger:$trig, fail_fp:"", fail_ts:0
+            })' "$HX_STATE" | hx_state_save || true
+        hx_log "auto-apply ok server=$_aat_id trigger=$_aat_trig"
+        return 0
+    fi
+    _aat_err=$(printf '%s' "${APPLY_OUT:-apply failed}" | tr '\r\n' '  ' | sed -E 's/[A-Za-z0-9_+\/=-]{24,}/<redacted>/g' | cut -c1-180)
+    jq --argjson ts "$_aat_now" --arg trig "$_aat_trig" --arg id "$_aat_id" --arg name "$_aat_name" --arg fp "$_aat_key" --arg err "$_aat_err" '
+        .auto_apply = ((if (.auto_apply | type) == "object" then .auto_apply else {} end) + {
+            last_run:$ts, last_status:"error", last_error:$err, last_server:$id,
+            last_server_name:$name, last_trigger:$trig, fail_fp:$fp, fail_ts:$ts
+        })' "$HX_STATE" | hx_state_save || true
+    hx_log "auto-apply failed server=$_aat_id trigger=$_aat_trig err=$_aat_err"
+    return 1
 }
 
 # ---------------------------------------------------------------- panel self-update (GitHub)
@@ -1252,6 +1324,13 @@ hx_subs_refresh() { # $1 optional subscription id ("" = all); caller holds refre
     [ -n "$results" ] || results="[]"
     rm -f "$HX_RUN"/refresh.$$.* "$tmp" "$tmp.2"
     hx_unlock
+    # A refresh can rotate parameters of the active server: reapply it when auto-apply is on.
+    if hx_auto_apply_enabled && [ "$(hx_active_stale)" = "true" ]; then
+        if hx_lock; then
+            hx_auto_apply_tick refresh || true
+            hx_unlock
+        fi
+    fi
     REFRESH_JSON=$(jq -cn --argjson r "$results" --argjson ts "$(now_ts)" '{ok:true, results:$r, ts:$ts}')
     return 0
 }

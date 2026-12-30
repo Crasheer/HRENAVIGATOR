@@ -300,7 +300,7 @@ case "$ROUTE" in
             _h=$(cat "$HX_HEALTH_FILE" 2>/dev/null)
             if printf '%s' "$_h" | jq -e 'type == "object"' >/dev/null 2>&1; then health="$_h"; fi
         fi
-        hx_ok "$(jq -c --argjson stale "$stale" --argjson prog "$aprog" --argjson health "$health" --argjson sub_auto "$(hx_sub_auto_json)" --argjson now "$(now_ts)" '
+        hx_ok "$(jq -c --argjson stale "$stale" --argjson prog "$aprog" --argjson health "$health" --argjson sub_auto "$(hx_sub_auto_json)" --argjson auto_apply "$(hx_auto_apply_json)" --argjson now "$(now_ts)" '
             ((.auto_select // {})) as $a |
             (if ($prog != null and (($prog.started // 0) + 1800 > $now)) then $prog else null end) as $pr |
             {
@@ -310,6 +310,7 @@ case "$ROUTE" in
               active_stale:$stale,
               updated:(.updated // 0),
               sub_auto:$sub_auto,
+              auto_apply:$auto_apply,
               auto_select: {
                 enabled:($a.enabled // false),
                 exclude:($a.exclude // []),
@@ -559,6 +560,39 @@ case "$ROUTE" in
             ( /opt/etc/hrenvpn-xray/sub-refresh.sh >/dev/null 2>&1 & )
         fi
         hx_ok "$(jq -cn --argjson sa "$sa_json" '{ok:true, sub_auto:$sa}')"
+        exit 0
+        ;;
+    auto-apply)
+        [ "$METHOD" = "POST" ] || { hx_fail "405 Method Not Allowed" "Используйте POST"; exit 0; }
+        hx_body || { hx_fail "400 Bad Request" "Некорректный запрос"; exit 0; }
+        en=$(printf '%s' "$HX_BODY" | jq -r 'if (.enabled | type) == "boolean" then (.enabled | tostring) else "bad" end' 2>/dev/null)
+        case "$en" in true|false) ;; *) hx_fail "400 Bad Request" "Некорректное значение"; exit 0 ;; esac
+        if ! hx_lock; then hx_fail "503 Service Unavailable" "Панель занята, повторите"; exit 0; fi
+        ts=$(now_ts); tmp="$HX_RUN/autoapply.$$.json"; save_ok=0
+        if jq --argjson ts "$ts" --arg en "$en" '
+            (if (.auto_apply | type) == "object" then .auto_apply else {} end) as $a |
+            .auto_apply = ($a + {
+                enabled: ($en == "true"),
+                fail_fp: (if $en == "true" then "" else ($a.fail_fp // "") end),
+                fail_ts: (if $en == "true" then 0 else ($a.fail_ts // 0) end)
+            }) | .updated = $ts' "$HX_STATE" > "$tmp" 2>/dev/null \
+            && cat "$tmp" | hx_state_save; then
+            save_ok=1
+        fi
+        rm -f "$tmp"
+        if [ "$save_ok" != "1" ]; then
+            hx_unlock
+            hx_fail "500 Internal Server Error" "Не удалось сохранить состояние"
+            exit 0
+        fi
+        newen=$(jq -r 'if (.auto_apply | type) == "object" and (.auto_apply | has("enabled")) then ((.auto_apply.enabled == true) | tostring) else "true" end' "$HX_STATE" 2>/dev/null)
+        aa_json=$(hx_auto_apply_json)
+        hx_unlock
+        hx_log "auto-apply settings enabled=$newen"
+        if [ "$newen" = "true" ] && [ -x /opt/etc/hrenvpn-xray/auto-apply.sh ]; then
+            ( /opt/etc/hrenvpn-xray/auto-apply.sh >/dev/null 2>&1 & )
+        fi
+        hx_ok "$(jq -cn --argjson aa "$aa_json" '{ok:true, auto_apply:$aa}')"
         exit 0
         ;;
     subscriptions/delete)

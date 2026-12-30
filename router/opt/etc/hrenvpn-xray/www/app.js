@@ -20,6 +20,7 @@
     autoFastUntil: 0,
     subAutoBusy: false,
     subAutoFastUntil: 0,
+    autoApplyBusy: false,
     statusBusy: false,
     logReq: 0,
     appUpdate: null,
@@ -106,6 +107,7 @@
     S.autoFastUntil = 0;
     S.subAutoBusy = false;
     S.subAutoFastUntil = 0;
+    S.autoApplyBusy = false;
     S.appUpdate = null;
     S.appUpdateBase = '';
     S.appUpdateBusy = false;
@@ -1001,6 +1003,73 @@
     await subAutoAction({ interval: iv }, 'Автообновление подписок: ' + (labels[iv] || (iv + ' с')));
   }
 
+  function autoApplyStatusText(a) {
+    var subs = (S.servers && S.servers.subscriptions) || [];
+    if (!subs.length) return 'Нет подписок.';
+    if (!a) return 'Автоприменение недоступно.';
+    if (!a.enabled) {
+      return 'Выключено. Если параметры активного сервера изменятся в подписке, его нужно будет применить вручную.';
+    }
+    var parts = [];
+    var nm = a.last_server_name || a.last_server || '';
+    if (a.last_run) {
+      if (a.last_status === 'ok') {
+        parts.push('Активный сервер' + (nm ? ' «' + nm + '»' : '') + ' применён заново ' + fmtTime(a.last_run) + ' — параметры в подписке изменились.');
+      } else if (a.last_status === 'error') {
+        parts.push('Не удалось применить' + (nm ? ' «' + nm + '»' : '') + ' ' + fmtTime(a.last_run) + '.');
+        if (a.last_error) parts.push('Причина: ' + a.last_error + '.');
+        var rt = Number(a.retry_at || 0);
+        if (rt > 0) parts.push('Повтор не раньше ' + fmtTime(rt) + '.');
+      }
+    }
+    if (!parts.length) {
+      parts.push('Включено. Активный сервер будет применён заново автоматически, если его параметры изменятся в подписке.');
+    }
+    return parts.join(' ');
+  }
+
+  function renderAutoApply() {
+    var card = $('autoApplyCard');
+    if (!card) return;
+    var subs = (S.servers && S.servers.subscriptions) || [];
+    card.classList.toggle('hidden', subs.length === 0);
+    if (!subs.length) return;
+    var a = (S.servers && S.servers.auto_apply) || { enabled: true, last_run: 0, last_status: '', last_error: '', last_server: '', last_server_name: '', last_trigger: '', retry_at: 0 };
+    var cb = $('autoApplyEnabled'), st = $('autoApplyStatus');
+    if (cb) { cb.checked = a.enabled !== false; cb.disabled = !!S.autoApplyBusy; }
+    if (st) {
+      st.textContent = autoApplyStatusText(a);
+      st.className = 'auto-status' +
+        ((a.enabled !== false && a.last_status === 'ok') ? ' is-ok' : '') +
+        ((a.enabled !== false && a.last_status === 'error') ? ' is-bad' : '');
+    }
+  }
+
+  async function setAutoApplyEnabled(enabled) {
+    if (S.autoApplyBusy) return;
+    enabled = !!enabled;
+    S.autoApplyBusy = true;
+    renderAutoApply();
+    try {
+      var d = await api('auto-apply', { method: 'POST', body: { enabled: enabled } });
+      if (d && d.auto_apply) {
+        if (!S.servers) S.servers = {};
+        S.servers.auto_apply = d.auto_apply;
+      }
+      toast(enabled ? 'Автоприменение включено' : 'Автоприменение выключено', 'ok');
+      S.subAutoFastUntil = Date.now() + 12000;
+      await Promise.all([loadServers(), loadStatus(true)]);
+      syncAutoPoll();
+    } catch (e) {
+      if (!e.unauthorized) toast(e.message || 'Ошибка автоприменения', 'err');
+      renderAutoApply();
+    } finally {
+      S.autoApplyBusy = false;
+      renderAutoApply();
+      syncAutoPoll();
+    }
+  }
+
   /* ------------------------------------------------------------ app self-update */
 
   function appUpdateStatusText(u) {
@@ -1337,6 +1406,7 @@
   function renderServers() {
     renderAutoSelect();
     renderSubAuto();
+    renderAutoApply();
     var data = S.servers;
     var box = $('subsList');
     if (!data) { syncAutoPoll(); return; }
@@ -1665,6 +1735,7 @@
     if ($('autoRunBtn')) $('autoRunBtn').addEventListener('click', function () { runAutoNow(); });
     if ($('subAutoEnabled')) $('subAutoEnabled').addEventListener('change', function () { setSubAutoEnabled(!!this.checked); });
     if ($('subAutoInterval')) $('subAutoInterval').addEventListener('change', function () { setSubAutoInterval(this); });
+    if ($('autoApplyEnabled')) $('autoApplyEnabled').addEventListener('change', function () { setAutoApplyEnabled(!!this.checked); });
     if ($('appUpdateEnabled')) $('appUpdateEnabled').addEventListener('change', function () { setAppUpdateEnabled(!!this.checked); });
     if ($('appUpdateInterval')) $('appUpdateInterval').addEventListener('change', function () { setAppUpdateInterval(this); });
     if ($('appUpdateCheckBtn')) $('appUpdateCheckBtn').addEventListener('click', function () { checkAppUpdate(); });
