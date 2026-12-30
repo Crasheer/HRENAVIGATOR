@@ -450,35 +450,60 @@ if [ "$_provider_prio" -gt 1 ]; then
     [ "$_px_priority" -gt 65534 ] && _px_priority=65534
 fi
 
-# Keep the panel's Xray uplink and outbounds on the real WAN netdev. A stale
-# value can point to another existing netdev (e.g. eth4 while WAN is eth3),
-# so compare with the detected WAN netdev instead of only checking existence.
+# Keep the panel's Xray uplink and outbounds on a real WAN netdev.
+# An explicit choice made in the panel (POST /uplink sets uplink_manual=true)
+# is respected even when WAN detection points to another interface: otherwise
+# proxy0-setup would revert, for example, a manual ppp0 selection back to nwg1
+# every minute. Only auto mode (uplink_iface empty, uplink_manual=false) or an
+# invalid/manual value pointing to Proxy0's own netdev follows detected WAN.
+_px_iface_net=""
+_px_iface_addr=$(printf '%s' "$_ifs" | jq -r '.Proxy0.address // ""' 2>/dev/null)
+if [ -n "$_px_iface_addr" ]; then
+    _px_iface_net=$(ip -o -4 addr show 2>/dev/null | awk -v a="$_px_iface_addr" '{
+        for (i = 1; i <= NF; i++) if ($i == "inet") {
+            split($(i + 1), p, "/");
+            if (p[1] == a) { gsub(":", "", $2); print $2; exit }
+        }
+    }')
+fi
+_bind_netdev="$_netdev"
 if [ -f "$HX_STATE" ]; then
     _cur=$(jq -r '.uplink_iface // ""' "$HX_STATE" 2>/dev/null)
-    if [ "$_cur" != "$_netdev" ]; then
-        if jq --arg i "$_netdev" '.uplink_iface = $i | .updated = (now | floor)' \
-            "$HX_STATE" > "$_tmp_out" 2>/dev/null && [ -s "$_tmp_out" ]; then
-            if chmod 600 "$_tmp_out" 2>/dev/null && mv -f "$_tmp_out" "$HX_STATE" 2>/dev/null; then
-                px_say "panel uplink iface set to '$_netdev' (was '${_cur:-empty}')"
+    _manual=$(jq -r 'if .uplink_manual == true then "true" else "false" end' "$HX_STATE" 2>/dev/null)
+    case "$_cur" in
+        ''|lo|*[!A-Za-z0-9._-]*) _cur_ok=0 ;;
+        *) [ -d "/sys/class/net/$_cur" ] && _cur_ok=1 || _cur_ok=0 ;;
+    esac
+    if [ "$_manual" = "true" ] && [ "$_cur_ok" = "1" ] && [ "$_cur" != "$_px_iface_net" ]; then
+        _bind_netdev="$_cur"
+    else
+        # Auto mode (or an invalid manual choice): follow the detected WAN netdev.
+        if [ "$_cur" != "$_netdev" ] || [ "$_manual" = "true" ]; then
+            if jq --arg i "$_netdev" '.uplink_iface = $i | .uplink_manual = false | .updated = (now | floor)' \
+                "$HX_STATE" > "$_tmp_out" 2>/dev/null && [ -s "$_tmp_out" ]; then
+                if chmod 600 "$_tmp_out" 2>/dev/null && mv -f "$_tmp_out" "$HX_STATE" 2>/dev/null; then
+                    px_say "panel uplink iface set to '$_netdev' (was '${_cur:-empty}')"
+                else
+                    rm -f "$_tmp_out" 2>/dev/null
+                    px_issue "cannot replace state.json with updated uplink iface"
+                fi
             else
                 rm -f "$_tmp_out" 2>/dev/null
-                px_issue "cannot replace state.json with updated uplink iface"
+                px_issue "cannot update state.json uplink iface"
             fi
-        else
-            rm -f "$_tmp_out" 2>/dev/null
-            px_issue "cannot update state.json uplink iface"
         fi
     fi
 fi
 
-# Bind Xray outbounds to the WAN netdev before Proxy0 takes the default route.
+# Bind Xray outbounds to the binding netdev before Proxy0 takes the default route.
 # Otherwise Xray's own dials would follow the default route into Proxy0 -> loop.
-# Always force the detected WAN netdev: an existing but wrong interface (for
-# example eth4 on a router whose WAN is eth3) would otherwise keep Xray from
-# dialing its servers and every tunnel test would time out.
+# The caller passes either the manually selected uplink or the detected WAN netdev.
 px_bind_outbounds() {
+    _bind="${1:-}"
+    case "$_bind" in ''|*[!A-Za-z0-9._-]*) return 0 ;; esac
+    [ -d "/sys/class/net/$_bind" ] || return 0
     [ -f "$HX_OUTBOUNDS" ] || return 0
-    jq --arg i "$_netdev" '
+    jq --arg i "$_bind" '
         if (.outbounds | type) != "array" then . else
             .outbounds |= map(
                 if (type == "object")
@@ -512,7 +537,7 @@ px_bind_outbounds() {
     cp "$HX_XRAY_CFG"/*.json "$_tmp_dir/" 2>/dev/null || true
     cp "$_tmp_out" "$_tmp_dir/04_outbounds.json" 2>/dev/null || { rm -rf "$_tmp_dir"; return 1; }
     if ! "$HX_XRAY_BIN" run -test -confdir "$_tmp_dir" >/dev/null 2>&1; then
-        px_issue "Xray config test failed after binding outbounds to $_netdev; left unchanged"
+        px_issue "Xray config test failed after binding outbounds to $_bind; left unchanged"
         rm -rf "$_tmp_dir" 2>/dev/null
         rm -f "$_tmp_out" "$_tmp_out.bak" 2>/dev/null
         return 1
@@ -533,14 +558,14 @@ px_bind_outbounds() {
     if ! px_restart_xkeen; then
         return 1
     fi
-    px_say "Xray outbounds bound to netdev $_netdev"
+    px_say "Xray outbounds bound to netdev $_bind"
     return 0
 }
 
 # Write XKeen excludes and policy first: the outbounds restart below will load them too.
 px_sync_xkeen_excludes
 px_ensure_xkeen_policy
-px_bind_outbounds || exit 0
+px_bind_outbounds "$_bind_netdev" || exit 0
 if [ "$_px_excl_changed" = "1" ] || [ "$_px_policy_changed" = "1" ]; then
     if [ "$_px_xkeen_restarted" != "1" ]; then
         px_restart_xkeen || exit 0

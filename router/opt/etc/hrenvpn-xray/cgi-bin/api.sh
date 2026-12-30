@@ -400,11 +400,14 @@ case "$ROUTE" in
         esac
         if ! hx_lock; then hx_fail "503 Service Unavailable" "Busy"; exit 0; fi
         tmp="$HX_RUN/statework.$"
-        jq --arg iface "$iface" '.uplink_iface = $iface | .updated = (now|floor)' "$HX_STATE" > "$tmp" 2>/dev/null \
+        manual=false
+        [ -n "$iface" ] && manual=true
+        jq --arg iface "$iface" --argjson manual "$manual" \
+            '.uplink_iface = $iface | .uplink_manual = $manual | .updated = (now|floor)' "$HX_STATE" > "$tmp" 2>/dev/null \
             && cat "$tmp" | hx_state_save
         rm -f "$tmp"
         hx_unlock
-        hx_log "uplink iface set to '${iface:-auto}' by $HX_SESSION_USER"
+        hx_log "uplink iface set to '${iface:-auto}' by $HX_SESSION_USER (manual=$manual)"
         hx_ok "$(jq -cn --arg iface "$iface" '{ok:true, uplink_iface:$iface}')"
         exit 0
         ;;
